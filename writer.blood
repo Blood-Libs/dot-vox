@@ -1,0 +1,442 @@
+/// Canonical MagicaVoxel `.vox` binary encoder (`VoxWriter` and `VoxScene.write_vox`)
+/// generating valid v150/v200 files 100% readable by `dot_vox 5.2.0` and MagicaVoxel.
+namespace dot_vox
+
+priv fn push_u32_checked(mut out: std.bytes.Bytes, v: u64) fails { VoxError } {
+    if v > 0xFFFF_FFFFu64 {
+        fail .IntegerOverflow
+    }
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn write_vox_string(mut out: std.bytes.Bytes, s: str) fails { VoxError } {
+    push_u32_checked(mut out, s.len())?
+    out.push_bytes(s)
+}
+
+priv fn write_vox_dict(mut out: std.bytes.Bytes, d: VoxDict) fails { VoxError } {
+    push_u32_checked(mut out, d.entries.len())?
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        write_vox_string(mut out, d.entries[i].key)?
+        write_vox_string(mut out, d.entries[i].value)?
+        i += 1u64
+    }
+}
+
+priv fn write_leaf_chunk(mut out: std.bytes.Bytes, id: [u8; 4], payload: [u8]) fails { VoxError } {
+    out.push_bytes(id)
+    push_u32_checked(mut out, payload.len())?
+    out.push_u32_le(0u32)
+    out.push_bytes(payload)
+}
+
+priv fn encode_model(mut children: std.bytes.Bytes, size: Size, voxels: [Voxel]) fails { VoxError } {
+    let size_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    size_buf.push_u32_le(size.x)
+    size_buf.push_u32_le(size.y)
+    size_buf.push_u32_le(size.z)
+    write_leaf_chunk(mut children, CHUNK_SIZE, size_buf.view_of())?
+
+    let n: u64 = voxels.len()
+    let xyzi_len: u64 = checked_add_u64(4u64, checked_mul_u64(n, 4u64)?)?
+    let xyzi_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xyzi_len)
+    push_u32_checked(mut xyzi_buf, n)?
+    let i: u64 = 0u64
+    while i < n {
+        let vx: Voxel = voxels[i]
+        if vx.i == 255u8 {
+            fail .InvalidWriterInput
+        }
+        xyzi_buf.push_byte(vx.x)
+        xyzi_buf.push_byte(vx.y)
+        xyzi_buf.push_byte(vx.z)
+        xyzi_buf.push_byte(vx.i + 1u8)
+        i += 1u64
+    }
+    write_leaf_chunk(mut children, CHUNK_XYZI, xyzi_buf.view_of())?
+}
+
+priv fn encode_scene_node(mut children: std.bytes.Bytes, node: SceneNode) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match node {
+        .Transform { node_id, attributes, child, reserved_id, layer_id, frames } => {
+            body.push_u32_le(node_id)
+            write_vox_dict(mut body, attributes)?
+            body.push_u32_le(child)
+            body.push_u32_le(reserved_id.to_u32())
+            body.push_u32_le(layer_id)
+            push_u32_checked(mut body, frames.len())?
+            let fi: u64 = 0u64
+            let fn_len: u64 = frames.len()
+            while fi < fn_len {
+                write_vox_dict(mut body, frames[fi].attributes)?
+                fi += 1u64
+            }
+            write_leaf_chunk(mut children, CHUNK_NTRN, body.view_of())?
+        }
+        .Group { node_id, attributes, children: cids } => {
+            body.push_u32_le(node_id)
+            write_vox_dict(mut body, attributes)?
+            push_u32_checked(mut body, cids.len())?
+            let ci: u64 = 0u64
+            let cn: u64 = cids.len()
+            while ci < cn {
+                body.push_u32_le(cids[ci])
+                ci += 1u64
+            }
+            write_leaf_chunk(mut children, CHUNK_NGRP, body.view_of())?
+        }
+        .Shape { node_id, attributes, models } => {
+            body.push_u32_le(node_id)
+            write_vox_dict(mut body, attributes)?
+            push_u32_checked(mut body, models.len())?
+            let mi: u64 = 0u64
+            let mn: u64 = models.len()
+            while mi < mn {
+                body.push_u32_le(models[mi].model_id)
+                write_vox_dict(mut body, models[mi].attributes)?
+                mi += 1u64
+            }
+            write_leaf_chunk(mut children, CHUNK_NSHP, body.view_of())?
+        }
+    }
+}
+
+priv fn encode_layer(mut children: std.bytes.Bytes, layer: Layer) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(layer.id)
+    write_vox_dict(mut body, layer.attributes)?
+    body.push_u32_le(layer.reserved_id.to_u32())
+    write_leaf_chunk(mut children, CHUNK_LAYR, body.view_of())?
+}
+
+priv fn encode_palette(mut children: std.bytes.Bytes, palette: [Color]) fails { VoxError } {
+    if palette.len() != 256u64 {
+        fail .InvalidWriterInput
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RGBA_CHUNK_LEN)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: Color = palette[i]
+        body.push_byte(c.r)
+        body.push_byte(c.g)
+        body.push_byte(c.b)
+        body.push_byte(c.a)
+        i += 1u64
+    }
+    write_leaf_chunk(mut children, CHUNK_RGBA, body.view_of())?
+}
+
+priv fn encode_index_map(mut children: std.bytes.Bytes, imap: [u8]) fails { VoxError } {
+    if imap.len() != IMAP_CHUNK_LEN {
+        fail .InvalidWriterInput
+    }
+    write_leaf_chunk(mut children, CHUNK_IMAP, imap)?
+}
+
+priv fn encode_material(mut children: std.bytes.Bytes, mat: Material) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(mat.id)
+    write_vox_dict(mut body, mat.properties)?
+    write_leaf_chunk(mut children, CHUNK_MATL, body.view_of())?
+}
+
+priv fn encode_legacy_material(mut children: std.bytes.Bytes, mat: LegacyMaterial) fails { VoxError } {
+    let bits: u32 = mat.property_bits & 0xFFu32
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    body.push_u32_le(mat.id.to_u32())
+    body.push_u32_le(mat.material_type.to_raw().to_u32())
+    body.push_u32_le(std.f32.to_bits(mat.weight))
+    body.push_u32_le(bits)
+    let bit: u32 = 0u32
+    while bit < 7u32 {
+        if (bits & (1u32 << bit)) != 0u32 {
+            body.push_u32_le(std.f32.to_bits(mat.prop_values[bit.to_u64()]))
+        }
+        bit += 1u32
+    }
+    write_leaf_chunk(mut children, CHUNK_MATT, body.view_of())?
+}
+
+priv fn encode_render_object(mut children: std.bytes.Bytes, ro: RenderObject) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_vox_dict(mut body, ro.attributes)?
+    write_leaf_chunk(mut children, CHUNK_ROBJ, body.view_of())?
+}
+
+priv fn encode_camera(mut children: std.bytes.Bytes, cam: Camera) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(cam.id.to_u32())
+    write_vox_dict(mut body, cam.attributes)?
+    write_leaf_chunk(mut children, CHUNK_RCAM, body.view_of())?
+}
+
+priv fn encode_notes(mut children: std.bytes.Bytes, notes: [str]) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u32_checked(mut body, notes.len())?
+    let i: u64 = 0u64
+    let n: u64 = notes.len()
+    while i < n {
+        write_vox_string(mut body, notes[i])?
+        i += 1u64
+    }
+    write_leaf_chunk(mut children, CHUNK_NOTE, body.view_of())?
+}
+
+/// Serialize a `VoxScene` into canonical MagicaVoxel `.vox` bytes.
+pub fn VoxScene.write_vox(scene: VoxScene) -> Vec<u8> fails { VoxError } {
+    let children: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if scene.pack_count is .Some(pc) {
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+        pb.push_u32_le(pc)
+        write_leaf_chunk(mut children, CHUNK_PACK, pb.view_of())?
+    }
+
+    let mi: u64 = 0u64
+    let mn: u64 = scene.models.len()
+    while mi < mn {
+        encode_model(mut children, scene.models[mi].size, scene.models[mi].voxels.view_of())?
+        mi += 1u64
+    }
+
+    let si: u64 = 0u64
+    let sn: u64 = scene.scenes.len()
+    while si < sn {
+        encode_scene_node(mut children, scene.scenes[si])?
+        si += 1u64
+    }
+
+    let li: u64 = 0u64
+    let ln: u64 = scene.layers.len()
+    while li < ln {
+        encode_layer(mut children, scene.layers[li])?
+        li += 1u64
+    }
+
+    if scene.has_custom_palette {
+        encode_palette(mut children, scene.palette.view_of())?
+    } else if scene.palette.len() != 0u64 && scene.palette.len() != 256u64 {
+        fail .InvalidWriterInput
+    }
+
+    if scene.has_custom_index_map {
+        encode_index_map(mut children, scene.index_map.view_of())?
+    } else if scene.index_map.len() != 0u64 && scene.index_map.len() != 256u64 {
+        fail .InvalidWriterInput
+    }
+
+    let mati: u64 = 0u64
+    let matn: u64 = scene.materials.len()
+    while mati < matn {
+        encode_material(mut children, scene.materials[mati])?
+        mati += 1u64
+    }
+
+    let lmi: u64 = 0u64
+    let lmn: u64 = scene.legacy_materials.len()
+    while lmi < lmn {
+        encode_legacy_material(mut children, scene.legacy_materials[lmi])?
+        lmi += 1u64
+    }
+
+    let roi: u64 = 0u64
+    let ron: u64 = scene.render_objects.len()
+    while roi < ron {
+        encode_render_object(mut children, scene.render_objects[roi])?
+        roi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    let cn: u64 = scene.cameras.len()
+    while ci < cn {
+        encode_camera(mut children, scene.cameras[ci])?
+        ci += 1u64
+    }
+
+    if !scene.notes.is_empty() {
+        encode_notes(mut children, scene.notes.view_of())?
+    }
+
+    let total_len: u64 = checked_add_u64(20u64, children.len())?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(VOX_MAGIC)
+    out.push_u32_le(scene.version)
+    out.push_bytes(CHUNK_MAIN)
+    out.push_u32_le(0u32)
+    push_u32_checked(mut out, children.len())?
+    out.push_bytes(children.view_of())
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Builder (`VoxWriter`)
+// ---------------------------------------------------------------------------
+
+/// Incremental canonical MagicaVoxel `.vox` binary writer backed by `std.bytes.Bytes`.
+///
+/// Streams child chunks into a single `MAIN` children buffer and emits the `"VOX "` header
+/// and `MAIN` container with exact `children_size` on `finish()`.
+pub struct VoxWriter {
+    pub version: u32
+    priv children: std.bytes.Bytes
+}
+
+/// Create a new `VoxWriter` targeting `version` (typically `VOX_VERSION_150` or `VOX_VERSION_200`).
+pub fn VoxWriter.new(version: u32) -> VoxWriter {
+    VoxWriter { version, children: std.bytes.Bytes.new() }
+}
+
+/// Create a `VoxWriter` targeting MagicaVoxel v150.
+pub fn VoxWriter.v150() -> VoxWriter {
+    VoxWriter.new(VOX_VERSION_150)
+}
+
+/// Create a `VoxWriter` targeting MagicaVoxel v200.
+pub fn VoxWriter.v200() -> VoxWriter {
+    VoxWriter.new(VOX_VERSION_200)
+}
+
+/// Write a `PACK` chunk declaring `num_models`.
+pub fn VoxWriter.write_pack(mut w: VoxWriter, num_models: u32) fails { VoxError } {
+    let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    pb.push_u32_le(num_models)
+    write_leaf_chunk(mut w.children, CHUNK_PACK, pb.view_of())?
+}
+
+/// Write a `SIZE` + `XYZI` voxel model pair.
+pub fn VoxWriter.write_model(mut w: VoxWriter, size: Size, voxels: [Voxel]) fails { VoxError } {
+    encode_model(mut w.children, size, voxels)?
+}
+
+/// Write an `nTRN` transform node chunk.
+pub fn VoxWriter.write_transform(
+    mut w: VoxWriter,
+    node_id: u32,
+    attributes: VoxDict,
+    child: u32,
+    reserved_id: i32,
+    layer_id: u32,
+    frames: [Frame],
+) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(node_id)
+    write_vox_dict(mut body, attributes)?
+    body.push_u32_le(child)
+    body.push_u32_le(reserved_id.to_u32())
+    body.push_u32_le(layer_id)
+    push_u32_checked(mut body, frames.len())?
+    let fi: u64 = 0u64
+    let fn_len: u64 = frames.len()
+    while fi < fn_len {
+        write_vox_dict(mut body, frames[fi].attributes)?
+        fi += 1u64
+    }
+    write_leaf_chunk(mut w.children, CHUNK_NTRN, body.view_of())?
+}
+
+/// Write an `nGRP` group node chunk.
+pub fn VoxWriter.write_group(
+    mut w: VoxWriter,
+    node_id: u32,
+    attributes: VoxDict,
+    children_ids: [u32],
+) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(node_id)
+    write_vox_dict(mut body, attributes)?
+    push_u32_checked(mut body, children_ids.len())?
+    let ci: u64 = 0u64
+    let cn: u64 = children_ids.len()
+    while ci < cn {
+        body.push_u32_le(children_ids[ci])
+        ci += 1u64
+    }
+    write_leaf_chunk(mut w.children, CHUNK_NGRP, body.view_of())?
+}
+
+/// Write an `nSHP` shape node chunk.
+pub fn VoxWriter.write_shape(
+    mut w: VoxWriter,
+    node_id: u32,
+    attributes: VoxDict,
+    models: [ShapeModel],
+) fails { VoxError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(node_id)
+    write_vox_dict(mut body, attributes)?
+    push_u32_checked(mut body, models.len())?
+    let mi: u64 = 0u64
+    let mn: u64 = models.len()
+    while mi < mn {
+        body.push_u32_le(models[mi].model_id)
+        write_vox_dict(mut body, models[mi].attributes)?
+        mi += 1u64
+    }
+    write_leaf_chunk(mut w.children, CHUNK_NSHP, body.view_of())?
+}
+
+/// Write any `SceneNode` (`nTRN`, `nGRP`, or `nSHP`).
+pub fn VoxWriter.write_scene_node(mut w: VoxWriter, node: SceneNode) fails { VoxError } {
+    encode_scene_node(mut w.children, node)?
+}
+
+/// Write a `LAYR` layer chunk.
+pub fn VoxWriter.write_layer(mut w: VoxWriter, layer: Layer) fails { VoxError } {
+    encode_layer(mut w.children, layer)?
+}
+
+/// Write a 256-color `RGBA` palette chunk.
+pub fn VoxWriter.write_palette(mut w: VoxWriter, palette: [Color]) fails { VoxError } {
+    encode_palette(mut w.children, palette)?
+}
+
+/// Write a 256-byte `IMAP` index map chunk.
+pub fn VoxWriter.write_index_map(mut w: VoxWriter, imap: [u8]) fails { VoxError } {
+    encode_index_map(mut w.children, imap)?
+}
+
+/// Write a MagicaVoxel v200 `MATL` material chunk.
+pub fn VoxWriter.write_material(mut w: VoxWriter, mat: Material) fails { VoxError } {
+    encode_material(mut w.children, mat)?
+}
+
+/// Write a legacy v150 `MATT` material chunk.
+pub fn VoxWriter.write_legacy_material(mut w: VoxWriter, mat: LegacyMaterial) fails { VoxError } {
+    encode_legacy_material(mut w.children, mat)?
+}
+
+/// Write an `rOBJ` render object chunk.
+pub fn VoxWriter.write_render_object(mut w: VoxWriter, ro: RenderObject) fails { VoxError } {
+    encode_render_object(mut w.children, ro)?
+}
+
+/// Write an `rCAM` render camera chunk.
+pub fn VoxWriter.write_camera(mut w: VoxWriter, cam: Camera) fails { VoxError } {
+    encode_camera(mut w.children, cam)?
+}
+
+/// Write a `NOTE` palette color names chunk.
+pub fn VoxWriter.write_notes(mut w: VoxWriter, notes: [str]) fails { VoxError } {
+    encode_notes(mut w.children, notes)?
+}
+
+/// Write an arbitrary raw child chunk `(id, content)` inside `MAIN`.
+pub fn VoxWriter.write_raw_chunk(mut w: VoxWriter, id: [u8; 4], content: [u8]) fails { VoxError } {
+    write_leaf_chunk(mut w.children, id, content)?
+}
+
+/// Finalize the `.vox` file, returning `"VOX "` + `version` + `MAIN` header + children bytes.
+pub fn VoxWriter.finish(w: VoxWriter) -> Vec<u8> fails { VoxError } {
+    let total_len: u64 = checked_add_u64(20u64, w.children.len())?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(VOX_MAGIC)
+    out.push_u32_le(w.version)
+    out.push_bytes(CHUNK_MAIN)
+    out.push_u32_le(0u32)
+    push_u32_checked(mut out, w.children.len())?
+    out.push_bytes(w.children.view_of())
+    out.into_vec()
+}

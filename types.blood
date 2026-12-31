@@ -1,0 +1,482 @@
+/// Core MagicaVoxel `.vox` constants, chunk identifiers, voxel geometry primitives,
+/// Signed Permutation Matrix `_r` rotation algebra, and legacy `MATT` material types.
+namespace dot_vox
+
+/// 4-byte ASCII magic signature `"VOX "`.
+pub const VOX_MAGIC: [u8; 4] = [0x56u8, 0x4Fu8, 0x58u8, 0x20u8]
+
+/// Little-endian `u32` representation of `"VOX "` (`0x20584F56`).
+pub const VOX_MAGIC_LE: u32 = 0x2058_4F56u32
+
+/// MagicaVoxel file format version 150 (classic 0.99.x).
+pub const VOX_VERSION_150: u32 = 150u32
+
+/// MagicaVoxel file format version 200 (modern 0.99.7+ with `rOBJ`/`rCAM`/`NOTE`/`IMAP`).
+pub const VOX_VERSION_200: u32 = 200u32
+
+/// Byte length of the `.vox` file header (`"VOX "` + `version: u32`).
+pub const VOX_FILE_HEADER_LEN: u64 = 8u64
+
+/// Byte length of every RIFF-like chunk header (`id: [u8; 4]` + `content_size: u32` + `children_size: u32`).
+pub const VOX_CHUNK_HEADER_LEN: u64 = 12u64
+
+// ---------------------------------------------------------------------------
+// Official MagicaVoxel Chunk Identifiers
+// ---------------------------------------------------------------------------
+
+pub const CHUNK_MAIN: [u8; 4] = [0x4Du8, 0x41u8, 0x49u8, 0x4Eu8] // "MAIN"
+pub const CHUNK_PACK: [u8; 4] = [0x50u8, 0x41u8, 0x43u8, 0x4Bu8] // "PACK"
+pub const CHUNK_SIZE: [u8; 4] = [0x53u8, 0x49u8, 0x5Au8, 0x45u8] // "SIZE"
+pub const CHUNK_XYZI: [u8; 4] = [0x58u8, 0x59u8, 0x5Au8, 0x49u8] // "XYZI"
+pub const CHUNK_RGBA: [u8; 4] = [0x52u8, 0x47u8, 0x42u8, 0x41u8] // "RGBA"
+pub const CHUNK_MATT: [u8; 4] = [0x4Du8, 0x41u8, 0x54u8, 0x54u8] // "MATT"
+pub const CHUNK_MATL: [u8; 4] = [0x4Du8, 0x41u8, 0x54u8, 0x4Cu8] // "MATL"
+pub const CHUNK_NTRN: [u8; 4] = [0x6Eu8, 0x54u8, 0x52u8, 0x4Eu8] // "nTRN"
+pub const CHUNK_NGRP: [u8; 4] = [0x6Eu8, 0x47u8, 0x52u8, 0x50u8] // "nGRP"
+pub const CHUNK_NSHP: [u8; 4] = [0x6Eu8, 0x53u8, 0x48u8, 0x50u8] // "nSHP"
+pub const CHUNK_LAYR: [u8; 4] = [0x4Cu8, 0x41u8, 0x59u8, 0x52u8] // "LAYR"
+pub const CHUNK_ROBJ: [u8; 4] = [0x72u8, 0x4Fu8, 0x42u8, 0x4Au8] // "rOBJ"
+pub const CHUNK_RCAM: [u8; 4] = [0x72u8, 0x43u8, 0x41u8, 0x4Du8] // "rCAM"
+pub const CHUNK_NOTE: [u8; 4] = [0x4Eu8, 0x4Fu8, 0x54u8, 0x45u8] // "NOTE"
+pub const CHUNK_IMAP: [u8; 4] = [0x49u8, 0x4Du8, 0x41u8, 0x50u8] // "IMAP"
+
+/// Classification of a 4-byte MagicaVoxel chunk identifier.
+@derive(Copy, Eq, Show)
+pub enum ChunkKind {
+    Main
+    Pack
+    Size
+    Xyzi
+    Rgba
+    Matt
+    Matl
+    NTrn
+    NGrp
+    NShp
+    Layr
+    RObj
+    RCam
+    Note
+    Imap
+    Unknown
+}
+
+/// Classify a 4-byte chunk ID into its `ChunkKind`.
+@inline(always)
+pub fn ChunkKind.from_id(id: [u8; 4]) -> ChunkKind {
+    if id4_eq(id, CHUNK_MAIN) { return .Main }
+    if id4_eq(id, CHUNK_SIZE) { return .Size }
+    if id4_eq(id, CHUNK_XYZI) { return .Xyzi }
+    if id4_eq(id, CHUNK_RGBA) { return .Rgba }
+    if id4_eq(id, CHUNK_MATL) { return .Matl }
+    if id4_eq(id, CHUNK_NTRN) { return .NTrn }
+    if id4_eq(id, CHUNK_NGRP) { return .NGrp }
+    if id4_eq(id, CHUNK_NSHP) { return .NShp }
+    if id4_eq(id, CHUNK_LAYR) { return .Layr }
+    if id4_eq(id, CHUNK_PACK) { return .Pack }
+    if id4_eq(id, CHUNK_MATT) { return .Matt }
+    if id4_eq(id, CHUNK_ROBJ) { return .RObj }
+    if id4_eq(id, CHUNK_RCAM) { return .RCam }
+    if id4_eq(id, CHUNK_NOTE) { return .Note }
+    if id4_eq(id, CHUNK_IMAP) { return .Imap }
+    .Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Voxel Geometry Primitives
+// ---------------------------------------------------------------------------
+
+/// 3D bounding dimensions of a voxel model (`SIZE` chunk).
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+/// A single voxel point `(x, y, z)` in right-handed Z-up coordinates with a palette index.
+///
+/// Matches `dot_vox::Voxel`: `i` is the **0-based** in-memory palette index (`0..=254`),
+/// which is `wire_color_index.saturating_sub(1)` from the `.vox` 1-based (`1..=255`) wire format.
+@derive(Copy, Eq, Show)
+pub struct Voxel {
+    pub x: u8
+    pub y: u8
+    pub z: u8
+    pub i: u8
+}
+
+/// Construct a `Voxel` from raw wire bytes `(x, y, z, wire_color_index)` where `wire_color_index` is 1-based.
+@inline(always)
+pub fn Voxel.from_wire(x: u8, y: u8, z: u8, wire_color_index: u8) -> Voxel {
+    Voxel { x, y, z, i: sat_sub_u8(wire_color_index, 1u8) }
+}
+
+/// Return the 1-based `.vox` wire color index (`v.i + 1` saturating at `255`).
+@inline(always)
+pub fn Voxel.wire_color_index(v: Voxel) -> u8 {
+    if v.i == 255u8 { 255u8 } else { v.i + 1u8 }
+}
+
+/// Signed 3D translation vector parsed from a frame's `_t` attribute.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+// ---------------------------------------------------------------------------
+// Signed Permutation Matrix Rotation (`_r` byte)
+// ---------------------------------------------------------------------------
+
+/// MagicaVoxel `_r` encoded 3x3 Signed Permutation Matrix (48 valid elements: 24 rotations + 24 reflections).
+///
+/// Bit layout:
+/// - Bits `0..=1`: column index (`0..=2`) of the non-zero entry in row 0
+/// - Bits `2..=3`: column index (`0..=2`, distinct from row 0) of the non-zero entry in row 1
+/// - Bit `4`: sign of row 0 (`0` => `+1`, `1` => `-1`)
+/// - Bit `5`: sign of row 1 (`0` => `+1`, `1` => `-1`)
+/// - Bit `6`: sign of row 2 (`0` => `+1`, `1` => `-1`)
+/// - Bit `7`: must be `0`
+@derive(Copy, Eq, Show)
+pub struct Rotation {
+    pub raw: u8
+}
+
+/// Identity signed permutation matrix `I_3` (`0b0000_0100` = `4`).
+pub const ROTATION_IDENTITY: Rotation = Rotation { raw: 0x04u8 }
+
+/// Validate and decode a raw `_r` byte into a `Rotation`.
+@inline(always)
+pub fn Rotation.from_byte(byte: u8) -> Rotation fails { VoxError } {
+    if (byte & 0x80u8) != 0u8 {
+        fail .InvalidRotation { raw: byte }
+    }
+    let nz1: u8 = byte & 0x03u8
+    let nz2: u8 = (byte >> 2u8) & 0x03u8
+    if nz1 == 3u8 || nz2 == 3u8 || nz1 == nz2 {
+        fail .InvalidRotation { raw: byte }
+    }
+    Rotation { raw: byte }
+}
+
+/// Return the raw `_r` byte encoding.
+@inline(always)
+pub fn Rotation.to_byte(r: Rotation) -> u8 {
+    r.raw
+}
+
+/// Row-major 3x3 integer signed permutation matrix `M[row][col]` with entries in `{-1, 0, 1}`.
+pub fn Rotation.to_matrix_i8(r: Rotation) -> [[i8; 3]; 3] {
+    let nz1: u64 = (r.raw & 0x03u8).to_u64()
+    let nz2: u64 = ((r.raw >> 2u8) & 0x03u8).to_u64()
+    let nz3: u64 = 3u64 - nz1 - nz2
+
+    let s0: i8 = if (r.raw & 0x10u8) == 0u8 { 1i8 } else { -1i8 }
+    let s1: i8 = if (r.raw & 0x20u8) == 0u8 { 1i8 } else { -1i8 }
+    let s2: i8 = if (r.raw & 0x40u8) == 0u8 { 1i8 } else { -1i8 }
+
+    let m: [[i8; 3]; 3] = [
+        [0i8, 0i8, 0i8],
+        [0i8, 0i8, 0i8],
+        [0i8, 0i8, 0i8],
+    ]
+    m[0u64][nz1] = s0
+    m[1u64][nz2] = s1
+    m[2u64][nz3] = s2
+    m
+}
+
+/// Row-major 3x3 `f32` matrix `M[row][col]`.
+pub fn Rotation.to_matrix_f32(r: Rotation) -> [[f32; 3]; 3] {
+    let nz1: u64 = (r.raw & 0x03u8).to_u64()
+    let nz2: u64 = ((r.raw >> 2u8) & 0x03u8).to_u64()
+    let nz3: u64 = 3u64 - nz1 - nz2
+
+    let s0: f32 = if (r.raw & 0x10u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+    let s1: f32 = if (r.raw & 0x20u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+    let s2: f32 = if (r.raw & 0x40u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+
+    let m: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    m[0u64][nz1] = s0
+    m[1u64][nz2] = s1
+    m[2u64][nz3] = s2
+    m
+}
+
+/// Column-major 3x3 `f32` matrix `cols[col][row]`, matching `dot_vox::Rotation::to_cols_array_2d()`.
+pub fn Rotation.to_cols_f32(r: Rotation) -> [[f32; 3]; 3] {
+    let nz1: u64 = (r.raw & 0x03u8).to_u64()
+    let nz2: u64 = ((r.raw >> 2u8) & 0x03u8).to_u64()
+    let nz3: u64 = 3u64 - nz1 - nz2
+
+    let s0: f32 = if (r.raw & 0x10u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+    let s1: f32 = if (r.raw & 0x20u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+    let s2: f32 = if (r.raw & 0x40u8) == 0u8 { 1.0f32 } else { -1.0f32 }
+
+    let cols: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+    cols[nz1][0u64] = s0
+    cols[nz2][1u64] = s1
+    cols[nz3][2u64] = s2
+    cols
+}
+
+/// Determinant of the signed permutation matrix: `+1` (proper rotation) or `-1` (reflection).
+@inline(always)
+pub fn Rotation.determinant(r: Rotation) -> i8 {
+    let nz1: u8 = r.raw & 0x03u8
+    let nz2: u8 = (r.raw >> 2u8) & 0x03u8
+    let perm_odd: bool = (nz1 == 0u8 && nz2 == 2u8)
+        || (nz1 == 1u8 && nz2 == 0u8)
+        || (nz1 == 2u8 && nz2 == 1u8)
+    let flips: u8 = ((r.raw >> 4u8) & 1u8) + ((r.raw >> 5u8) & 1u8) + ((r.raw >> 6u8) & 1u8)
+    let total_odd: bool = perm_odd != ((flips & 1u8) != 0u8)
+    if total_odd { -1i8 } else { 1i8 }
+}
+
+/// Integer-only composition `lhs * rhs` of two signed permutation matrices.
+@inline(always)
+pub fn Rotation.mul(lhs: Rotation, rhs: Rotation) -> Rotation {
+    let rhs0: u8 = rhs.raw & 0x03u8
+    let rhs1: u8 = (rhs.raw >> 2u8) & 0x03u8
+    let rhs2: u8 = 3u8 - rhs0 - rhs1
+    let rhs_rows: [u8; 3] = [rhs0, rhs1, rhs2]
+
+    let lhs0: u8 = lhs.raw & 0x03u8
+    let lhs1: u8 = (lhs.raw >> 2u8) & 0x03u8
+    let lhs2: u8 = 3u8 - lhs0 - lhs1
+    let lhs_signs: u8 = (lhs.raw >> 4u8) & 0x07u8
+
+    let res_r0: u8 = rhs_rows[lhs0.to_u64()]
+    let res_r1: u8 = rhs_rows[lhs1.to_u64()]
+    let rhs_signs: u8 = (rhs.raw >> 4u8) & 0x07u8
+
+    let rs0: u8 = (rhs_signs >> lhs0) & 1u8
+    let rs1: u8 = (rhs_signs >> lhs1) & 1u8
+    let rs2: u8 = (rhs_signs >> lhs2) & 1u8
+    let rhs_perm_signs: u8 = rs0 | (rs1 << 1u8) | (rs2 << 2u8)
+    let signs: u8 = lhs_signs ^ rhs_perm_signs
+    Rotation { raw: res_r0 | (res_r1 << 2u8) | (signs << 4u8) }
+}
+
+/// Apply `r` to a 3D integer vector `(x, y, z)`, returning `M * v`.
+@inline(always)
+pub fn Rotation.apply_i32(r: Rotation, x: i32, y: i32, z: i32) -> Position {
+    let v: [i32; 3] = [x, y, z]
+    let nz1: u64 = (r.raw & 0x03u8).to_u64()
+    let nz2: u64 = ((r.raw >> 2u8) & 0x03u8).to_u64()
+    let nz3: u64 = 3u64 - nz1 - nz2
+
+    let rx: i32 = if (r.raw & 0x10u8) == 0u8 { v[nz1] } else { -v[nz1] }
+    let ry: i32 = if (r.raw & 0x20u8) == 0u8 { v[nz2] } else { -v[nz2] }
+    let rz: i32 = if (r.raw & 0x40u8) == 0u8 { v[nz3] } else { -v[nz3] }
+    Position { x: rx, y: ry, z: rz }
+}
+
+/// Decompose `r` into a unit quaternion `[x, y, z, w]` and uniform sign scale `[±1, ±1, ±1]`,
+/// matching `dot_vox::Rotation::to_quat_scale()`.
+pub fn Rotation.to_quat_scale(r: Rotation) -> ([f32; 4], [f32; 3]) {
+    let nz1: u8 = r.raw & 0x03u8
+    let nz2: u8 = (r.raw >> 2u8) & 0x03u8
+    let flip: u64 = ((r.raw >> 4u8) & 0x07u8).to_u64()
+
+    let si: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let sf: [f32; 3] = [-1.0f32, -1.0f32, -1.0f32]
+    let sq2: f32 = 0.7071067811865476f32
+
+    let even_map: [u64; 8] = [0u64, 3u64, 2u64, 1u64, 1u64, 2u64, 3u64, 0u64]
+    let odd_map: [u64; 8] = [3u64, 0u64, 1u64, 2u64, 2u64, 1u64, 0u64, 3u64]
+    let even_flip_neg: [bool; 8] = [false, true, true, false, true, false, false, true]
+    let odd_flip_neg: [bool; 8] = [true, false, false, true, false, true, true, false]
+
+    if nz1 == 0u8 && nz2 == 1u8 {
+        let quats: [[f32; 4]; 4] = [
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ]
+        return (quats[even_map[flip]], if even_flip_neg[flip] { sf } else { si })
+    }
+    if nz1 == 0u8 && nz2 == 2u8 {
+        let quats: [[f32; 4]; 4] = [
+            [0.0f32, sq2, sq2, 0.0f32],
+            [sq2, 0.0f32, 0.0f32, sq2],
+            [sq2, 0.0f32, 0.0f32, -sq2],
+            [0.0f32, sq2, -sq2, 0.0f32],
+        ]
+        return (quats[odd_map[flip]], if odd_flip_neg[flip] { sf } else { si })
+    }
+    if nz1 == 1u8 && nz2 == 2u8 {
+        let quats: [[f32; 4]; 4] = [
+            [0.5f32, 0.5f32, 0.5f32, -0.5f32],
+            [0.5f32, -0.5f32, 0.5f32, 0.5f32],
+            [0.5f32, -0.5f32, -0.5f32, -0.5f32],
+            [0.5f32, 0.5f32, -0.5f32, 0.5f32],
+        ]
+        return (quats[even_map[flip]], if even_flip_neg[flip] { sf } else { si })
+    }
+    if nz1 == 1u8 && nz2 == 0u8 {
+        let quats: [[f32; 4]; 4] = [
+            [0.0f32, 0.0f32, sq2, sq2],
+            [0.0f32, 0.0f32, sq2, -sq2],
+            [sq2, sq2, 0.0f32, 0.0f32],
+            [sq2, -sq2, 0.0f32, 0.0f32],
+        ]
+        return (quats[odd_map[flip]], if odd_flip_neg[flip] { sf } else { si })
+    }
+    if nz1 == 2u8 && nz2 == 0u8 {
+        let quats: [[f32; 4]; 4] = [
+            [0.5f32, 0.5f32, 0.5f32, 0.5f32],
+            [0.5f32, -0.5f32, -0.5f32, 0.5f32],
+            [0.5f32, 0.5f32, -0.5f32, -0.5f32],
+            [0.5f32, -0.5f32, 0.5f32, -0.5f32],
+        ]
+        return (quats[even_map[flip]], if even_flip_neg[flip] { sf } else { si })
+    }
+    // (2, 1)
+    let quats: [[f32; 4]; 4] = [
+        [0.0f32, sq2, 0.0f32, -sq2],
+        [sq2, 0.0f32, sq2, 0.0f32],
+        [0.0f32, sq2, 0.0f32, sq2],
+        [sq2, 0.0f32, -sq2, 0.0f32],
+    ]
+    (quats[odd_map[flip]], if odd_flip_neg[flip] { sf } else { si })
+}
+
+// ---------------------------------------------------------------------------
+// Legacy MagicaVoxel v150 Material (`MATT` chunk)
+// ---------------------------------------------------------------------------
+
+pub const MATT_PROP_PLASTIC: u32 = 0x01u32
+pub const MATT_PROP_ROUGHNESS: u32 = 0x02u32
+pub const MATT_PROP_SPECULAR: u32 = 0x04u32
+pub const MATT_PROP_IOR: u32 = 0x08u32
+pub const MATT_PROP_ATTENUATION: u32 = 0x10u32
+pub const MATT_PROP_POWER: u32 = 0x20u32
+pub const MATT_PROP_GLOW: u32 = 0x40u32
+pub const MATT_PROP_IS_TOTAL_POWER: u32 = 0x80u32
+
+/// Material type in a legacy v150 `MATT` chunk.
+@derive(Copy, Eq, Show)
+pub enum MattType {
+    Diffuse
+    Metal
+    Glass
+    Emissive
+}
+
+/// Decode a raw `MATT` material type `i32` (`0..=3`).
+@inline(always)
+pub fn MattType.from_raw(raw: i32) -> MattType fails { VoxError } {
+    if raw == 0i32 { return .Diffuse }
+    if raw == 1i32 { return .Metal }
+    if raw == 2i32 { return .Glass }
+    if raw == 3i32 { return .Emissive }
+    fail .InvalidMaterialType { raw }
+}
+
+/// Encode `MattType` to its wire `i32` value (`0..=3`).
+@inline(always)
+pub fn MattType.to_raw(t: MattType) -> i32 {
+    match t {
+        .Diffuse => 0i32,
+        .Metal => 1i32,
+        .Glass => 2i32,
+        .Emissive => 3i32,
+    }
+}
+
+/// Decoded legacy MagicaVoxel v150 `MATT` material chunk.
+///
+/// Compact 44-byte `@derive(Copy, Eq, Show)` representation storing the 7 optional `f32`
+/// properties indexed by bits `0..=6` of `property_bits`.
+@derive(Copy, Eq, Show)
+pub struct LegacyMaterial {
+    /// Material ID (`1..=255`).
+    pub id: i32
+    /// Material model (`Diffuse`, `Metal`, `Glass`, `Emissive`).
+    pub material_type: MattType
+    /// Blend weight (`0.0..=1.0`; `1.0` for `Diffuse`).
+    pub weight: f32
+    /// Bitmask of present properties (`MATT_PROP_*`).
+    pub property_bits: u32
+    /// Decoded float values for bits 0..=6 (`0.0` when bit is unset).
+    pub prop_values: [f32; 7]
+}
+
+/// Construct a `LegacyMaterial` from explicit optional properties.
+pub fn LegacyMaterial.new(
+    id: i32,
+    material_type: MattType,
+    weight: f32,
+    plastic: Option<f32>,
+    roughness: Option<f32>,
+    specular: Option<f32>,
+    ior: Option<f32>,
+    attenuation: Option<f32>,
+    power: Option<f32>,
+    glow: Option<f32>,
+    is_total_power: bool,
+) -> LegacyMaterial {
+    let bits: u32 = 0u32
+    let vals: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if plastic is .Some(v) { bits = bits | MATT_PROP_PLASTIC; vals[0u64] = v }
+    if roughness is .Some(v) { bits = bits | MATT_PROP_ROUGHNESS; vals[1u64] = v }
+    if specular is .Some(v) { bits = bits | MATT_PROP_SPECULAR; vals[2u64] = v }
+    if ior is .Some(v) { bits = bits | MATT_PROP_IOR; vals[3u64] = v }
+    if attenuation is .Some(v) { bits = bits | MATT_PROP_ATTENUATION; vals[4u64] = v }
+    if power is .Some(v) { bits = bits | MATT_PROP_POWER; vals[5u64] = v }
+    if glow is .Some(v) { bits = bits | MATT_PROP_GLOW; vals[6u64] = v }
+    if is_total_power { bits = bits | MATT_PROP_IS_TOTAL_POWER }
+    LegacyMaterial { id, material_type, weight, property_bits: bits, prop_values: vals }
+}
+
+@inline(always)
+pub fn LegacyMaterial.plastic(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_PLASTIC) != 0u32 { .Some(m.prop_values[0u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.roughness(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_ROUGHNESS) != 0u32 { .Some(m.prop_values[1u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.specular(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_SPECULAR) != 0u32 { .Some(m.prop_values[2u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.ior(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_IOR) != 0u32 { .Some(m.prop_values[3u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.attenuation(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_ATTENUATION) != 0u32 { .Some(m.prop_values[4u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.power(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_POWER) != 0u32 { .Some(m.prop_values[5u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.glow(m: LegacyMaterial) -> Option<f32> {
+    if (m.property_bits & MATT_PROP_GLOW) != 0u32 { .Some(m.prop_values[6u64]) } else { .None }
+}
+
+@inline(always)
+pub fn LegacyMaterial.is_total_power(m: LegacyMaterial) -> bool {
+    (m.property_bits & MATT_PROP_IS_TOTAL_POWER) != 0u32
+}

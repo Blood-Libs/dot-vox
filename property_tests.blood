@@ -1,0 +1,350 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `VoxView`, `VoxChunkIter`,
+/// `VoxelIter`, `DictIter`, `ModelViewIter`, and typed chunk views, plus `std.Tape`
+/// round-trip property suites and zero-trap fuzzing over arbitrary and mutated bytes.
+namespace dot_vox
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn walk_dict_zero_alloc(d: DictIter) -> u64 {
+    let it: DictIter = d
+    let acc: u64 = it.len().to_u64()
+    loop {
+        let .Some(e) = it.next() else { break }
+        acc = acc + e.key.len() + e.value.len()
+        let i: u64 = 0u64
+        while i < e.key.len() {
+            acc = acc + e.key[i].to_u64()
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < e.value.len() {
+            acc = acc + e.value[j].to_u64()
+            j += 1u64
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_vox_full_walk(buf: [u8]) -> u64 fails { VoxError } {
+    let view: VoxView = VoxView.parse(buf)?
+    let acc: u64 = view.version.to_u64() + view.validate_chunks()?
+
+    let pal: PaletteView = view.palette()?
+    let pi: u64 = 0u64
+    while pi < 256u64 {
+        let c: Color = pal.color_at(pi.to_u8())
+        acc = acc + c.to_rgba_u32().to_u64()
+        pi += 1u64
+    }
+
+    let imap: IndexMapView = view.index_map()?
+    let ii: u64 = 0u64
+    while ii < 256u64 {
+        acc = acc + imap.get(ii.to_u8()).to_u64()
+        ii += 1u64
+    }
+
+    let mit: ModelViewIter = view.models()
+    loop {
+        let .Some(mv) = mit.next()? else { break }
+        acc = acc + mv.size.x.to_u64() + mv.size.y.to_u64() + mv.size.z.to_u64()
+        let vit: VoxelIter = mv.voxels
+        loop {
+            let .Some(vx) = vit.next() else { break }
+            acc = acc + vx.x.to_u64() + vx.y.to_u64() + vx.z.to_u64() + vx.i.to_u64()
+        }
+    }
+
+    let cit: VoxChunkIter = view.chunks()
+    loop {
+        let .Some(ch) = cit.next()? else { break }
+        if ch.header.children_size != 0u32 {
+            continue
+        }
+        match ch.header.kind {
+            .Pack => {
+                acc = acc + ch.as_pack()?.to_u64()
+            }
+            .Size => {
+                let s: Size = ch.as_size()?
+                acc = acc + s.x.to_u64() + s.y.to_u64() + s.z.to_u64()
+            }
+            .Xyzi => {
+                let vit: VoxelIter = ch.as_voxels()?
+                acc = acc + vit.len().to_u64()
+                loop {
+                    let .Some(vx) = vit.next() else { break }
+                    acc = acc + vx.x.to_u64() + vx.y.to_u64() + vx.z.to_u64() + vx.i.to_u64()
+                }
+            }
+            .Rgba => {
+                let pv: PaletteView = ch.as_palette()?
+                acc = acc + pv.color_at(0u8).to_rgba_u32().to_u64()
+            }
+            .Imap => {
+                let iv: IndexMapView = ch.as_index_map()?
+                acc = acc + iv.get(0u8).to_u64()
+            }
+            .Matt => {
+                let lm: LegacyMaterial = ch.as_legacy_material()?
+                acc = acc + lm.id.to_u32().to_u64() + lm.property_bits.to_u64()
+                if lm.ior() is .Some(v) {
+                    acc = acc + std.f32.to_bits(v).to_u64()
+                }
+            }
+            .Matl => {
+                let mv: MaterialView = ch.as_material()?
+                acc = acc + mv.id.to_u64() + walk_dict_zero_alloc(mv.properties)
+                if mv.roughness() is .Some(r) {
+                    acc = acc + std.f32.to_bits(r).to_u64()
+                }
+            }
+            .NTrn => {
+                let tv: TransformNodeView = ch.as_transform_node()?
+                acc = acc + tv.node_id.to_u64() + tv.child_id.to_u64() + tv.layer_id.to_u64()
+                    + walk_dict_zero_alloc(tv.attributes())
+                let fit: FrameIter = tv.frames()
+                loop {
+                    let .Some(fv) = fit.next() else { break }
+                    acc = acc + walk_dict_zero_alloc(fv.attributes)
+                    if fv.position() is .Some(p) {
+                        acc = acc + p.x.to_u32().to_u64() + p.y.to_u32().to_u64() + p.z.to_u32().to_u64()
+                    }
+                    if fv.orientation() is .Some(rot) {
+                        let cols: [[f32; 3]; 3] = rot.to_cols_f32()
+                        acc = acc + std.f32.to_bits(cols[0u64][0u64]).to_u64()
+                    }
+                }
+            }
+            .NGrp => {
+                let gv: GroupNodeView = ch.as_group_node()?
+                acc = acc + gv.node_id.to_u64() + walk_dict_zero_alloc(gv.attributes())
+                let ch_it: ChildIdIter = gv.children()
+                loop {
+                    let .Some(cid) = ch_it.next() else { break }
+                    acc = acc + cid.to_u64()
+                }
+            }
+            .NShp => {
+                let sv: ShapeNodeView = ch.as_shape_node()?
+                acc = acc + sv.node_id.to_u64() + walk_dict_zero_alloc(sv.attributes())
+                let sm_it: ShapeModelIter = sv.models()
+                loop {
+                    let .Some(sm) = sm_it.next() else { break }
+                    acc = acc + sm.model_id.to_u64() + walk_dict_zero_alloc(sm.attributes)
+                }
+            }
+            .Layr => {
+                let lv: LayerView = ch.as_layer()?
+                acc = acc + lv.id.to_u64() + walk_dict_zero_alloc(lv.attributes)
+                if lv.is_hidden() { acc = acc + 1u64 }
+                if lv.color() is .Some(c) { acc = acc + c.to_rgba_u32().to_u64() }
+            }
+            .RObj => {
+                let rv: RenderObjectView = ch.as_render_object()?
+                acc = acc + walk_dict_zero_alloc(rv.attributes)
+            }
+            .RCam => {
+                let cv: CameraView = ch.as_camera()?
+                acc = acc + cv.id.to_u32().to_u64() + walk_dict_zero_alloc(cv.attributes)
+            }
+            .Note => {
+                let nit: NoteIter = ch.as_note()?
+                loop {
+                    let .Some(s) = nit.next() else { break }
+                    acc = acc + s.len()
+                }
+            }
+            .Main | .Unknown => {
+                acc = acc + ch.content.len()
+            }
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_vox_full_walk_all_chunk_types" {
+    let raw: Vec<u8> = build_full_v200_scene_bytes()?
+    let score: u64 = zero_alloc_vox_full_walk(raw.view_of())?
+    assert score > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    b.to_str() catch { std.Malformed { .. } => "a" }
+}
+
+test "prop_vox_writer_roundtrip_and_zero_alloc_walk" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let perms: [u8; 6] = [0x04u8, 0x08u8, 0x09u8, 0x01u8, 0x02u8, 0x06u8]
+
+    for _ in 0u64..10u64 {
+        let ver: u32 = if t.pick(2u64) == 0u64 { VOX_VERSION_150 } else { VOX_VERSION_200 }
+        let scene: VoxScene = VoxScene.empty(ver)
+        let n_models: u64 = 1u64 + t.pick(3u64)
+        let mi: u64 = 0u64
+        while mi < n_models {
+            let sx: u32 = (1u64 + t.pick(32u64)).to_u32()
+            let sy: u32 = (1u64 + t.pick(32u64)).to_u32()
+            let sz: u32 = (1u64 + t.pick(32u64)).to_u32()
+            let nv: u64 = t.pick(20u64)
+            let voxels: Vec<Voxel> = Vec.with_capacity<Voxel>(nv)
+            let vi: u64 = 0u64
+            while vi < nv {
+                voxels.push(Voxel {
+                    x: t.pick(sx.to_u64()).to_u8(),
+                    y: t.pick(sy.to_u64()).to_u8(),
+                    z: t.pick(sz.to_u64()).to_u8(),
+                    i: t.pick(255u64).to_u8(),
+                })
+                vi += 1u64
+            }
+            scene.models.push(Model { size: Size { x: sx, y: sy, z: sz }, voxels })
+            mi += 1u64
+        }
+
+        // Add transform + shape node with random rotation & translation
+        let rot_b: u8 = perms[t.pick(6u64)] | (t.pick(8u64).to_u8() << 4u8)
+        let tx: i64 = t.pick(200u64).to_i64() - 100i64
+        let ty: i64 = t.pick(200u64).to_i64() - 100i64
+        let tz: i64 = t.pick(200u64).to_i64() - 100i64
+        let fdict: VoxDict = VoxDict.new()
+        fdict.insert("_t", "$tx $ty $tz")
+        fdict.insert("_r", "$rot_b")
+        let frames: Vec<Frame> = []
+        frames.push(Frame { attributes: fdict })
+        scene.scenes.push(.Transform {
+            node_id: 0u32,
+            attributes: make_dict_1("_name", draw_ascii_str(mut t, 8u64)),
+            child: 1u32,
+            reserved_id: -1i32,
+            layer_id: 0u32,
+            frames,
+        })
+        let sm: Vec<ShapeModel> = []
+        sm.push(ShapeModel { model_id: 0u32, attributes: VoxDict.new() })
+        scene.scenes.push(.Shape { node_id: 1u32, attributes: VoxDict.new(), models: sm })
+
+        // Layer + MATL
+        scene.layers.push(Layer {
+            id: 0u32,
+            attributes: make_dict_1("_name", draw_ascii_str(mut t, 6u64)),
+            reserved_id: -1i32,
+        })
+        let mp: VoxDict = VoxDict.new()
+        mp.insert("_type", "_diffuse")
+        mp.insert("_weight", "1")
+        scene.materials.push(Material { id: (1u64 + t.pick(250u64)).to_u32(), properties: mp })
+
+        if t.pick(2u64) == 1u64 {
+            scene.has_custom_palette = true
+            scene.palette[0u64] = Color {
+                r: t.pick(256u64).to_u8(),
+                g: t.pick(256u64).to_u8(),
+                b: t.pick(256u64).to_u8(),
+                a: 255u8,
+            }
+        }
+
+        let encoded: Vec<u8> = scene.write_vox()?
+        let decoded: VoxScene = VoxScene.parse(encoded.view_of())?
+        assert decoded == scene
+
+        // Also prove 0-alloc streaming walk succeeds on every generated scene
+        let score: u64 = zero_alloc_vox_full_walk(encoded.view_of())?
+        assert score > 0u64
+    }
+}
+
+priv fn fuzz_try_view(buf: [u8]) -> u64 {
+    zero_alloc_vox_full_walk(buf) catch {
+        VoxError.Truncated { .. }
+        | VoxError.IntegerOverflow
+        | VoxError.InvalidMagic { .. }
+        | VoxError.InvalidMainChunk { .. }
+        | VoxError.ChunkOutOfBounds { .. }
+        | VoxError.InvalidChunkLength { .. }
+        | VoxError.InvalidVoxelCount { .. }
+        | VoxError.InvalidDictCount { .. }
+        | VoxError.InvalidStringLength { .. }
+        | VoxError.InvalidUtf8 { .. }
+        | VoxError.InvalidRotation { .. }
+        | VoxError.InvalidMaterialType { .. }
+        | VoxError.InvalidMaterialBits { .. }
+        | VoxError.InvalidNodeCount { .. }
+        | VoxError.InvalidWriterInput => 0u64,
+    }
+}
+
+priv fn fuzz_try_scene(buf: [u8]) -> u64 {
+    let sc: VoxScene = VoxScene.parse(buf) catch {
+        VoxError.Truncated { .. }
+        | VoxError.IntegerOverflow
+        | VoxError.InvalidMagic { .. }
+        | VoxError.InvalidMainChunk { .. }
+        | VoxError.ChunkOutOfBounds { .. }
+        | VoxError.InvalidChunkLength { .. }
+        | VoxError.InvalidVoxelCount { .. }
+        | VoxError.InvalidDictCount { .. }
+        | VoxError.InvalidStringLength { .. }
+        | VoxError.InvalidUtf8 { .. }
+        | VoxError.InvalidRotation { .. }
+        | VoxError.InvalidMaterialType { .. }
+        | VoxError.InvalidMaterialBits { .. }
+        | VoxError.InvalidNodeCount { .. }
+        | VoxError.InvalidWriterInput => return 0u64,
+    }
+    sc.models.len() + sc.scenes.len() + sc.materials.len() + sc.layers.len()
+}
+
+test "fuzz_vox_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: Vec<u8> = build_full_v200_scene_bytes()?
+
+    for _ in 0u64..40u64 {
+        // 1. Completely arbitrary bytes
+        let raw: Vec<u8> = draw_bytes(mut t, 220u64)
+        let _ = fuzz_try_view(raw.view_of())
+        let _ = fuzz_try_scene(raw.view_of())
+
+        // 2. Random byte flips & truncations on a valid multi-chunk v200 .vox file
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mutated.len())
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = t.pick(mutated.len() + 1u64)
+        let sl: [u8] = mutated.view_of()[0u64..trunc_len]
+        let _ = fuzz_try_view(sl)
+        let _ = fuzz_try_scene(sl)
+    }
+}

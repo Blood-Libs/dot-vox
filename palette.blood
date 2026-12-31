@@ -1,0 +1,246 @@
+/// MagicaVoxel `RGBA` 256-color palette (including the official default 256-color palette),
+/// `IMAP` 256-byte index map, and zero-allocation `PaletteView` / `IndexMapView`.
+namespace dot_vox
+
+/// Fixed byte length of a MagicaVoxel `RGBA` palette chunk (`256 * 4` bytes).
+pub const RGBA_CHUNK_LEN: u64 = 1024u64
+
+/// Fixed byte length of a MagicaVoxel `IMAP` index map chunk (`256` bytes).
+pub const IMAP_CHUNK_LEN: u64 = 256u64
+
+/// An 8-bit per channel RGBA color stored in a MagicaVoxel palette or layer attribute.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Construct a `Color` from a packed little-endian `u32` (`0xAABBGGRR`, i.e. `[r, g, b, a]` bytes).
+@inline(always)
+pub fn Color.from_rgba_u32(packed: u32) -> Color {
+    Color {
+        r: (packed & 0xFFu32).to_u8(),
+        g: ((packed >> 8u32) & 0xFFu32).to_u8(),
+        b: ((packed >> 16u32) & 0xFFu32).to_u8(),
+        a: ((packed >> 24u32) & 0xFFu32).to_u8(),
+    }
+}
+
+/// Pack `Color` as little-endian `0xAABBGGRR` (`[r, g, b, a]`).
+@inline(always)
+pub fn Color.to_rgba_u32(c: Color) -> u32 {
+    c.r.to_u32()
+        | (c.g.to_u32() << 8u32)
+        | (c.b.to_u32() << 16u32)
+        | (c.a.to_u32() << 24u32)
+}
+
+/// Convert `Color` to a 4-byte `[r, g, b, a]` array.
+@inline(always)
+pub fn Color.to_bytes(c: Color) -> [u8; 4] {
+    [c.r, c.g, c.b, c.a]
+}
+
+/// Construct a `Color` from `[r, g, b, a]`.
+@inline(always)
+pub fn Color.from_bytes(b: [u8; 4]) -> Color {
+    Color { r: b[0u64], g: b[1u64], b: b[2u64], a: b[3u64] }
+}
+
+/// Official MagicaVoxel default 256-color palette packed as little-endian `0xAABBGGRR`.
+///
+/// Entry `0` corresponds to `.vox` file color index `1` (`Voxel.i == 0`), ...,
+/// entry `254` corresponds to file color index `255` (`Voxel.i == 254`), and entry `255`
+/// is the unused trailing slot (`0x00000000`).
+pub const DEFAULT_PALETTE_RGBA_U32: [u32; 256] = [
+    0xffffffffu32, 0xffccffffu32, 0xff99ffffu32, 0xff66ffffu32, 0xff33ffffu32, 0xff00ffffu32, 0xffffccffu32, 0xffccccffu32,
+    0xff99ccffu32, 0xff66ccffu32, 0xff33ccffu32, 0xff00ccffu32, 0xffff99ffu32, 0xffcc99ffu32, 0xff9999ffu32, 0xff6699ffu32,
+    0xff3399ffu32, 0xff0099ffu32, 0xffff66ffu32, 0xffcc66ffu32, 0xff9966ffu32, 0xff6666ffu32, 0xff3366ffu32, 0xff0066ffu32,
+    0xffff33ffu32, 0xffcc33ffu32, 0xff9933ffu32, 0xff6633ffu32, 0xff3333ffu32, 0xff0033ffu32, 0xffff00ffu32, 0xffcc00ffu32,
+    0xff9900ffu32, 0xff6600ffu32, 0xff3300ffu32, 0xff0000ffu32, 0xffffffccu32, 0xffccffccu32, 0xff99ffccu32, 0xff66ffccu32,
+    0xff33ffccu32, 0xff00ffccu32, 0xffffccccu32, 0xffccccccu32, 0xff99ccccu32, 0xff66ccccu32, 0xff33ccccu32, 0xff00ccccu32,
+    0xffff99ccu32, 0xffcc99ccu32, 0xff9999ccu32, 0xff6699ccu32, 0xff3399ccu32, 0xff0099ccu32, 0xffff66ccu32, 0xffcc66ccu32,
+    0xff9966ccu32, 0xff6666ccu32, 0xff3366ccu32, 0xff0066ccu32, 0xffff33ccu32, 0xffcc33ccu32, 0xff9933ccu32, 0xff6633ccu32,
+    0xff3333ccu32, 0xff0033ccu32, 0xffff00ccu32, 0xffcc00ccu32, 0xff9900ccu32, 0xff6600ccu32, 0xff3300ccu32, 0xff0000ccu32,
+    0xffffff99u32, 0xffccff99u32, 0xff99ff99u32, 0xff66ff99u32, 0xff33ff99u32, 0xff00ff99u32, 0xffffcc99u32, 0xffcccc99u32,
+    0xff99cc99u32, 0xff66cc99u32, 0xff33cc99u32, 0xff00cc99u32, 0xffff9999u32, 0xffcc9999u32, 0xff999999u32, 0xff669999u32,
+    0xff339999u32, 0xff009999u32, 0xffff6699u32, 0xffcc6699u32, 0xff996699u32, 0xff666699u32, 0xff336699u32, 0xff006699u32,
+    0xffff3399u32, 0xffcc3399u32, 0xff993399u32, 0xff663399u32, 0xff333399u32, 0xff003399u32, 0xffff0099u32, 0xffcc0099u32,
+    0xff990099u32, 0xff660099u32, 0xff330099u32, 0xff000099u32, 0xffffff66u32, 0xffccff66u32, 0xff99ff66u32, 0xff66ff66u32,
+    0xff33ff66u32, 0xff00ff66u32, 0xffffcc66u32, 0xffcccc66u32, 0xff99cc66u32, 0xff66cc66u32, 0xff33cc66u32, 0xff00cc66u32,
+    0xffff9966u32, 0xffcc9966u32, 0xff999966u32, 0xff669966u32, 0xff339966u32, 0xff009966u32, 0xffff6666u32, 0xffcc6666u32,
+    0xff996666u32, 0xff666666u32, 0xff336666u32, 0xff006666u32, 0xffff3366u32, 0xffcc3366u32, 0xff993366u32, 0xff663366u32,
+    0xff333366u32, 0xff003366u32, 0xffff0066u32, 0xffcc0066u32, 0xff990066u32, 0xff660066u32, 0xff330066u32, 0xff000066u32,
+    0xffffff33u32, 0xffccff33u32, 0xff99ff33u32, 0xff66ff33u32, 0xff33ff33u32, 0xff00ff33u32, 0xffffcc33u32, 0xffcccc33u32,
+    0xff99cc33u32, 0xff66cc33u32, 0xff33cc33u32, 0xff00cc33u32, 0xffff9933u32, 0xffcc9933u32, 0xff999933u32, 0xff669933u32,
+    0xff339933u32, 0xff009933u32, 0xffff6633u32, 0xffcc6633u32, 0xff996633u32, 0xff666633u32, 0xff336633u32, 0xff006633u32,
+    0xffff3333u32, 0xffcc3333u32, 0xff993333u32, 0xff663333u32, 0xff333333u32, 0xff003333u32, 0xffff0033u32, 0xffcc0033u32,
+    0xff990033u32, 0xff660033u32, 0xff330033u32, 0xff000033u32, 0xffffff00u32, 0xffccff00u32, 0xff99ff00u32, 0xff66ff00u32,
+    0xff33ff00u32, 0xff00ff00u32, 0xffffcc00u32, 0xffcccc00u32, 0xff99cc00u32, 0xff66cc00u32, 0xff33cc00u32, 0xff00cc00u32,
+    0xffff9900u32, 0xffcc9900u32, 0xff999900u32, 0xff669900u32, 0xff339900u32, 0xff009900u32, 0xffff6600u32, 0xffcc6600u32,
+    0xff996600u32, 0xff666600u32, 0xff336600u32, 0xff006600u32, 0xffff3300u32, 0xffcc3300u32, 0xff993300u32, 0xff663300u32,
+    0xff333300u32, 0xff003300u32, 0xffff0000u32, 0xffcc0000u32, 0xff990000u32, 0xff660000u32, 0xff330000u32, 0xff0000eeu32,
+    0xff0000ddu32, 0xff0000bbu32, 0xff0000aau32, 0xff000088u32, 0xff000077u32, 0xff000055u32, 0xff000044u32, 0xff000022u32,
+    0xff000011u32, 0xff00ee00u32, 0xff00dd00u32, 0xff00bb00u32, 0xff00aa00u32, 0xff008800u32, 0xff007700u32, 0xff005500u32,
+    0xff004400u32, 0xff002200u32, 0xff001100u32, 0xffee0000u32, 0xffdd0000u32, 0xffbb0000u32, 0xffaa0000u32, 0xff880000u32,
+    0xff770000u32, 0xff550000u32, 0xff440000u32, 0xff220000u32, 0xff110000u32, 0xffeeeeeeu32, 0xffddddddu32, 0xffbbbbbbu32,
+    0xffaaaaaau32, 0xff888888u32, 0xff777777u32, 0xff555555u32, 0xff444444u32, 0xff222222u32, 0xff111111u32, 0x00000000u32,
+]
+
+/// O(1), zero-allocation lookup into the official MagicaVoxel default palette (0-based `0..=255`).
+@inline(always)
+pub fn default_palette_color(index: u8) -> Color {
+    Color.from_rgba_u32(DEFAULT_PALETTE_RGBA_U32[index.to_u64()])
+}
+
+/// Materialize the official 256-entry MagicaVoxel default palette as an owned `Vec<Color>`.
+pub fn default_palette_vec() -> Vec<Color> {
+    let out: Vec<Color> = Vec.with_capacity<Color>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out.push(Color.from_rgba_u32(DEFAULT_PALETTE_RGBA_U32[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Official MagicaVoxel default `IMAP` entry for slot `index` (`[1, 2, ..., 255, 0]`).
+@inline(always)
+pub fn default_index_map_entry(index: u8) -> u8 {
+    ((index.to_u16() + 1u16) & 0xFFu16).to_u8()
+}
+
+/// Materialize the official 256-byte default `IMAP` table (`[1, 2, ..., 255, 0]`).
+pub fn default_index_map_vec() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out.push(default_index_map_entry(i.to_u8()))
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation PaletteView & IndexMapView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a 256-color MagicaVoxel palette (either custom `RGBA` chunk or default).
+@derive(Copy)
+pub struct PaletteView {
+    priv has_custom: bool
+    priv raw: [u8]
+}
+
+/// Construct a `PaletteView` backed by the official MagicaVoxel default palette.
+@inline(always)
+pub fn PaletteView.default_palette() -> PaletteView {
+    PaletteView { has_custom: false, raw: [] }
+}
+
+/// Construct a `PaletteView` from a validated 1024-byte `RGBA` chunk payload.
+@inline(always)
+pub fn PaletteView.from_rgba_chunk(content: [u8]) -> PaletteView from { content } fails { VoxError } {
+    if content.len() != RGBA_CHUNK_LEN {
+        fail .InvalidChunkLength {
+            id: CHUNK_RGBA,
+            expected: RGBA_CHUNK_LEN,
+            actual: content.len(),
+        }
+    }
+    PaletteView { has_custom: true, raw: content }
+}
+
+/// True if this view refers to a custom `RGBA` chunk from the `.vox` file.
+@inline(always)
+pub fn PaletteView.is_custom(p: PaletteView) -> bool {
+    p.has_custom
+}
+
+/// Look up color at 0-based palette slot `index` (`0..=255`, matching `Voxel.i` and `dot_vox`).
+@inline(always)
+pub fn PaletteView.color_at(p: PaletteView, index: u8) -> Color {
+    if p.has_custom {
+        let off: u64 = index.to_u64() * 4u64
+        Color {
+            r: p.raw[off],
+            g: p.raw[off + 1u64],
+            b: p.raw[off + 2u64],
+            a: p.raw[off + 3u64],
+        }
+    } else {
+        default_palette_color(index)
+    }
+}
+
+/// Look up color using a 1-based `.vox` wire color index (`1..=255` maps to slot `0..=254`).
+@inline(always)
+pub fn PaletteView.color_for_wire_index(p: PaletteView, wire_index: u8) -> Color {
+    p.color_at(sat_sub_u8(wire_index, 1u8))
+}
+
+/// Copy all 256 colors into an owned `Vec<Color>`.
+pub fn PaletteView.to_vec(p: PaletteView) -> Vec<Color> {
+    let out: Vec<Color> = Vec.with_capacity<Color>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out.push(p.color_at(i.to_u8()))
+        i += 1u64
+    }
+    out
+}
+
+/// Zero-allocation view of a 256-byte MagicaVoxel `IMAP` color index remap table.
+@derive(Copy)
+pub struct IndexMapView {
+    priv has_custom: bool
+    priv raw: [u8]
+}
+
+/// Construct an `IndexMapView` backed by the default identity map `[1, 2, ..., 255, 0]`.
+@inline(always)
+pub fn IndexMapView.default_map() -> IndexMapView {
+    IndexMapView { has_custom: false, raw: [] }
+}
+
+/// Construct an `IndexMapView` from a validated 256-byte `IMAP` chunk payload.
+@inline(always)
+pub fn IndexMapView.from_imap_chunk(content: [u8]) -> IndexMapView from { content } fails { VoxError } {
+    if content.len() != IMAP_CHUNK_LEN {
+        fail .InvalidChunkLength {
+            id: CHUNK_IMAP,
+            expected: IMAP_CHUNK_LEN,
+            actual: content.len(),
+        }
+    }
+    IndexMapView { has_custom: true, raw: content }
+}
+
+/// True if this view refers to a custom `IMAP` chunk from the `.vox` file.
+@inline(always)
+pub fn IndexMapView.is_custom(m: IndexMapView) -> bool {
+    m.has_custom
+}
+
+/// Look up the remapped palette index at slot `index` (`0..=255`).
+@inline(always)
+pub fn IndexMapView.get(m: IndexMapView, index: u8) -> u8 {
+    if m.has_custom {
+        m.raw[index.to_u64()]
+    } else {
+        default_index_map_entry(index)
+    }
+}
+
+/// Copy all 256 entries into an owned `Vec<u8>`.
+pub fn IndexMapView.to_vec(m: IndexMapView) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out.push(m.get(i.to_u8()))
+        i += 1u64
+    }
+    out
+}

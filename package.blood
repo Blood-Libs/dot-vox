@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation binary codec for MagicaVoxel (`.vox` v150 / v200) 3D voxel
+/// scenes: full RIFF-like chunk tree (`MAIN`, `PACK`, `SIZE`, `XYZI`, `RGBA`, `MATT`, `MATL`,
+/// `nTRN`, `nGRP`, `nSHP`, `LAYR`, `rOBJ`, `rCAM`, `NOTE`, `IMAP`), official 256-color default
+/// palette & index map, `DICT` length-prefixed UTF-8 reader, Signed Permutation Matrix `_r`
+/// rotation algebra, zero-alloc streaming `VoxView`, high-level `VoxScene` AST, and canonical
+/// `VoxWriter` encoder 100% compatible with `dot_vox 5.2.0`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "dot_vox"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

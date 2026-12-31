@@ -1,0 +1,536 @@
+/// High-level owned MagicaVoxel AST (`VoxScene`, `VoxDict`, `Model`, `Material`, `SceneNode`,
+/// `Frame`, `ShapeModel`, `Layer`, `RenderObject`, `Camera`) parsed over `VoxView`.
+namespace dot_vox
+
+// ---------------------------------------------------------------------------
+// Owned Ordered Dictionary (`VoxDict`)
+// ---------------------------------------------------------------------------
+
+/// Owned UTF-8 key/value entry inside a `VoxDict`.
+@derive(Eq, Show)
+pub struct DictEntry {
+    pub key: str
+    pub value: str
+}
+
+/// Duplicate a `DictEntry`.
+pub fn DictEntry.duplicate(e: DictEntry) -> DictEntry {
+    DictEntry { key: e.key.clone(), value: e.value.clone() }
+}
+
+/// Insertion-order-preserving MagicaVoxel `DICT` of UTF-8 `(key, value)` pairs.
+@derive(Eq, Show)
+pub struct VoxDict {
+    pub entries: Vec<DictEntry>
+}
+
+/// Construct an empty `VoxDict`.
+pub fn VoxDict.new() -> VoxDict {
+    VoxDict { entries: [] }
+}
+
+/// Construct an empty `VoxDict` with pre-allocated entry capacity.
+pub fn VoxDict.with_capacity(cap: u64) -> VoxDict {
+    VoxDict { entries: Vec.with_capacity<DictEntry>(cap) }
+}
+
+/// Materialize a `VoxDict` from a zero-alloc `DictIter`.
+pub fn VoxDict.from_iter(it: DictIter) -> VoxDict fails { VoxError } {
+    let cur: DictIter = it
+    let entries: Vec<DictEntry> = Vec.with_capacity<DictEntry>(cur.len().to_u64())
+    loop {
+        let .Some(ev) = cur.next() else { break }
+        let k: str = std.text.from_utf8_slice(ev.key) catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+        }
+        let v: str = std.text.from_utf8_slice(ev.value) catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+        }
+        entries.push(DictEntry { key: k, value: v })
+    }
+    VoxDict { entries }
+}
+
+/// Deep-duplicate a `VoxDict`.
+pub fn VoxDict.duplicate(d: VoxDict) -> VoxDict {
+    let out: Vec<DictEntry> = Vec.with_capacity<DictEntry>(d.entries.len())
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        out.push(d.entries[i].duplicate())
+        i += 1u64
+    }
+    VoxDict { entries: out }
+}
+
+/// Number of entries in `d`.
+@inline(always)
+pub fn VoxDict.len(d: VoxDict) -> u64 {
+    d.entries.len()
+}
+
+/// True if `d` contains zero entries.
+@inline(always)
+pub fn VoxDict.is_empty(d: VoxDict) -> bool {
+    d.entries.is_empty()
+}
+
+/// Insert or replace `key` with `value` in `d`, preserving insertion order.
+pub fn VoxDict.insert(mut d: VoxDict, key: str, value: str) {
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        if d.entries[i].key == key {
+            d.entries[i].value = value.clone()
+            return
+        }
+        i += 1u64
+    }
+    d.entries.push(DictEntry { key: key.clone(), value: value.clone() })
+}
+
+/// True if `d` contains `key`.
+pub fn VoxDict.contains(d: VoxDict, key: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        if d.entries[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Look up `key`, returning a borrowed `view str` if present.
+pub fn VoxDict.get_view(d: VoxDict, key: str) -> Option<view str> from { d } {
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        if d.entries[i].key == key {
+            return .Some(d.entries[i].value[0u64..d.entries[i].value.len()])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up `key`, returning an owned clone of its value if present.
+pub fn VoxDict.get(d: VoxDict, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = d.entries.len()
+    while i < n {
+        if d.entries[i].key == key {
+            return .Some(d.entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn VoxDict.get_u8(d: VoxDict, key: str) -> Option<u8> {
+    let .Some(v) = d.get_view(key) else { return .None }
+    parse_u8_ascii(v)
+}
+
+pub fn VoxDict.get_u32(d: VoxDict, key: str) -> Option<u32> {
+    let .Some(v) = d.get_view(key) else { return .None }
+    parse_u32_ascii(v)
+}
+
+pub fn VoxDict.get_i32(d: VoxDict, key: str) -> Option<i32> {
+    let .Some(v) = d.get_view(key) else { return .None }
+    parse_i32_ascii(v)
+}
+
+pub fn VoxDict.get_f32(d: VoxDict, key: str) -> Option<f32> {
+    let .Some(v) = d.get_view(key) else { return .None }
+    parse_f32_ascii(v)
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Scene Data Types
+// ---------------------------------------------------------------------------
+
+/// A renderable 3D voxel model (`SIZE` + `XYZI`).
+@derive(Eq, Show)
+pub struct Model {
+    pub size: Size
+    pub voxels: Vec<Voxel>
+}
+
+/// Byte size of `m` when serialized as `SIZE` + `XYZI` chunks (`40 + 4 * voxels.len()`).
+@inline(always)
+pub fn Model.num_vox_bytes(m: Model) -> u64 {
+    40u64 + 4u64 * m.voxels.len()
+}
+
+/// A MagicaVoxel v200 PBR material (`MATL` chunk).
+@derive(Eq, Show)
+pub struct Material {
+    pub id: u32
+    pub properties: VoxDict
+}
+
+pub fn Material.material_type(m: Material) -> Option<str> { m.properties.get("_type") }
+pub fn Material.weight(m: Material) -> Option<f32> { m.properties.get_f32("_weight") }
+pub fn Material.metalness(m: Material) -> Option<f32> { m.properties.get_f32("_metal") }
+pub fn Material.roughness(m: Material) -> Option<f32> { m.properties.get_f32("_rough") }
+pub fn Material.specular(m: Material) -> Option<f32> { m.properties.get_f32("_sp") }
+pub fn Material.spec(m: Material) -> Option<f32> { m.properties.get_f32("_spec") }
+pub fn Material.refractive_index(m: Material) -> Option<f32> { m.properties.get_f32("_ior") }
+pub fn Material.ri(m: Material) -> Option<f32> { m.properties.get_f32("_ri") }
+pub fn Material.emission(m: Material) -> Option<f32> { m.properties.get_f32("_emit") }
+pub fn Material.low_dynamic_range_scale(m: Material) -> Option<f32> { m.properties.get_f32("_ldr") }
+pub fn Material.attenuation(m: Material) -> Option<f32> { m.properties.get_f32("_att") }
+pub fn Material.radiant_flux(m: Material) -> Option<f32> { m.properties.get_f32("_flux") }
+pub fn Material.plastic(m: Material) -> Option<f32> { m.properties.get_f32("_plastic") }
+pub fn Material.phase(m: Material) -> Option<f32> { m.properties.get_f32("_g") }
+pub fn Material.opacity(m: Material) -> Option<f32> { m.properties.get_f32("_alpha") }
+pub fn Material.transparency(m: Material) -> Option<f32> { m.properties.get_f32("_trans") }
+pub fn Material.density(m: Material) -> Option<f32> { m.properties.get_f32("_d") }
+pub fn Material.media(m: Material) -> Option<f32> { m.properties.get_f32("_media") }
+pub fn Material.media_type(m: Material) -> Option<str> { m.properties.get("_media_type") }
+
+/// A keyframe inside an `nTRN` transform node.
+@derive(Eq, Show)
+pub struct Frame {
+    pub attributes: VoxDict
+}
+
+pub fn Frame.empty() -> Frame {
+    Frame { attributes: VoxDict.new() }
+}
+
+pub fn Frame.duplicate(f: Frame) -> Frame {
+    Frame { attributes: f.attributes.duplicate() }
+}
+
+/// Parse `_t` translation `"x y z"`.
+pub fn Frame.position(f: Frame) -> Option<Position> {
+    let .Some(v) = f.attributes.get_view("_t") else { return .None }
+    let .Some((x, y, z)) = parse_i32_triple_ascii(v) else { return .None }
+    .Some(Position { x, y, z })
+}
+
+/// Parse `_r` signed permutation rotation byte.
+pub fn Frame.orientation(f: Frame) -> Option<Rotation> {
+    let .Some(b) = f.attributes.get_u8("_r") else { return .None }
+    let r: Rotation = Rotation.from_byte(b) catch {
+        VoxError.InvalidRotation { .. }
+        | VoxError.Truncated { .. }
+        | VoxError.IntegerOverflow
+        | VoxError.InvalidMagic { .. }
+        | VoxError.InvalidMainChunk { .. }
+        | VoxError.ChunkOutOfBounds { .. }
+        | VoxError.InvalidChunkLength { .. }
+        | VoxError.InvalidVoxelCount { .. }
+        | VoxError.InvalidDictCount { .. }
+        | VoxError.InvalidStringLength { .. }
+        | VoxError.InvalidUtf8 { .. }
+        | VoxError.InvalidMaterialType { .. }
+        | VoxError.InvalidMaterialBits { .. }
+        | VoxError.InvalidNodeCount { .. }
+        | VoxError.InvalidWriterInput => return .None,
+    }
+    .Some(r)
+}
+
+/// Parse `_f` keyframe index.
+pub fn Frame.frame_index(f: Frame) -> Option<u32> {
+    f.attributes.get_u32("_f")
+}
+
+/// A model reference inside an `nSHP` shape node.
+@derive(Eq, Show)
+pub struct ShapeModel {
+    pub model_id: u32
+    pub attributes: VoxDict
+}
+
+pub fn ShapeModel.duplicate(sm: ShapeModel) -> ShapeModel {
+    ShapeModel { model_id: sm.model_id, attributes: sm.attributes.duplicate() }
+}
+
+/// Parse `_f` keyframe index.
+pub fn ShapeModel.frame_index(sm: ShapeModel) -> Option<u32> {
+    sm.attributes.get_u32("_f")
+}
+
+/// Scene graph node (`nTRN`, `nGRP`, or `nSHP`).
+@derive(Eq, Show)
+pub enum SceneNode {
+    Transform {
+        pub node_id: u32
+        pub attributes: VoxDict
+        pub child: u32
+        pub reserved_id: i32
+        pub layer_id: u32
+        pub frames: Vec<Frame>
+    }
+    Group {
+        pub node_id: u32
+        pub attributes: VoxDict
+        pub children: Vec<u32>
+    }
+    Shape {
+        pub node_id: u32
+        pub attributes: VoxDict
+        pub models: Vec<ShapeModel>
+    }
+}
+
+/// A MagicaVoxel layer (`LAYR` chunk).
+@derive(Eq, Show)
+pub struct Layer {
+    pub id: u32
+    pub attributes: VoxDict
+    pub reserved_id: i32
+}
+
+pub fn Layer.name(l: Layer) -> Option<str> {
+    l.attributes.get("_name")
+}
+
+pub fn Layer.is_hidden(l: Layer) -> bool {
+    let .Some(v) = l.attributes.get_view("_hidden") else { return false }
+    slice_eq(v, "1")
+}
+
+pub fn Layer.color(l: Layer) -> Option<Color> {
+    let .Some(v) = l.attributes.get_view("_color") else { return .None }
+    let .Some((r, g, b)) = parse_u8_triple_ascii(v) else { return .None }
+    .Some(Color { r, g, b, a: 0u8 })
+}
+
+/// A MagicaVoxel render object (`rOBJ` chunk).
+@derive(Eq, Show)
+pub struct RenderObject {
+    pub attributes: VoxDict
+}
+
+pub fn RenderObject.object_type(ro: RenderObject) -> Option<str> {
+    ro.attributes.get("_type")
+}
+
+/// A MagicaVoxel render camera (`rCAM` chunk).
+@derive(Eq, Show)
+pub struct Camera {
+    pub id: i32
+    pub attributes: VoxDict
+}
+
+pub fn Camera.mode(cam: Camera) -> Option<str> {
+    cam.attributes.get("_mode")
+}
+
+pub fn Camera.fov(cam: Camera) -> Option<f32> {
+    cam.attributes.get_f32("_fov")
+}
+
+pub fn Camera.radius(cam: Camera) -> Option<f32> {
+    cam.attributes.get_f32("_radius")
+}
+
+/// Complete high-level parsed MagicaVoxel `.vox` scene.
+@derive(Eq, Show)
+pub struct VoxScene {
+    pub version: u32
+    pub pack_count: Option<u32>
+    pub models: Vec<Model>
+    pub palette: Vec<Color>
+    pub has_custom_palette: bool
+    pub index_map: Vec<u8>
+    pub has_custom_index_map: bool
+    pub materials: Vec<Material>
+    pub legacy_materials: Vec<LegacyMaterial>
+    pub scenes: Vec<SceneNode>
+    pub layers: Vec<Layer>
+    pub render_objects: Vec<RenderObject>
+    pub cameras: Vec<Camera>
+    pub notes: Vec<str>
+    pub unknown_chunk_count: u32
+}
+
+/// Construct an empty `VoxScene` with the official default palette and index map.
+pub fn VoxScene.empty(version: u32) -> VoxScene {
+    VoxScene {
+        version,
+        pack_count: .None,
+        models: [],
+        palette: default_palette_vec(),
+        has_custom_palette: false,
+        index_map: default_index_map_vec(),
+        has_custom_index_map: false,
+        materials: [],
+        legacy_materials: [],
+        scenes: [],
+        layers: [],
+        render_objects: [],
+        cameras: [],
+        notes: [],
+        unknown_chunk_count: 0u32,
+    }
+}
+
+/// Parse a complete MagicaVoxel `.vox` binary file into an owned `VoxScene`.
+pub fn VoxScene.parse(data: [u8]) -> VoxScene fails { VoxError } {
+    let view: VoxView = VoxView.parse(data)?
+    let pack_count: Option<u32> = .None
+    let pending_size: Option<Size> = .None
+    let models: Vec<Model> = []
+    let palette: Vec<Color> = default_palette_vec()
+    let has_custom_palette: bool = false
+    let index_map: Vec<u8> = default_index_map_vec()
+    let has_custom_index_map: bool = false
+    let materials: Vec<Material> = []
+    let legacy_materials: Vec<LegacyMaterial> = []
+    let scenes: Vec<SceneNode> = []
+    let layers: Vec<Layer> = []
+    let render_objects: Vec<RenderObject> = []
+    let cameras: Vec<Camera> = []
+    let notes: Vec<str> = []
+    let unknown_chunk_count: u32 = 0u32
+
+    let it: VoxChunkIter = view.chunks()
+    loop {
+        let .Some(chunk) = it.next()? else { break }
+        if chunk.header.children_size != 0u32 {
+            unknown_chunk_count += 1u32
+            continue
+        }
+        match chunk.header.kind {
+            .Pack => {
+                pack_count = .Some(chunk.as_pack()?)
+            }
+            .Size => {
+                pending_size = .Some(chunk.as_size()?)
+            }
+            .Xyzi => {
+                let vit: VoxelIter = chunk.as_voxels()?
+                if pending_size is .Some(sz) {
+                    let voxels: Vec<Voxel> = Vec.with_capacity<Voxel>(vit.len().to_u64())
+                    loop {
+                        let .Some(vx) = vit.next() else { break }
+                        voxels.push(vx)
+                    }
+                    models.push(Model { size: sz, voxels })
+                }
+            }
+            .Rgba => {
+                let pv: PaletteView = chunk.as_palette()?
+                palette = pv.to_vec()
+                has_custom_palette = true
+            }
+            .Imap => {
+                let iv: IndexMapView = chunk.as_index_map()?
+                index_map = iv.to_vec()
+                has_custom_index_map = true
+            }
+            .Matt => {
+                legacy_materials.push(chunk.as_legacy_material()?)
+            }
+            .Matl => {
+                let mv: MaterialView = chunk.as_material()?
+                let props: VoxDict = VoxDict.from_iter(mv.properties)?
+                materials.push(Material { id: mv.id, properties: props })
+            }
+            .NTrn => {
+                let tv: TransformNodeView = chunk.as_transform_node()?
+                let attrs: VoxDict = VoxDict.from_iter(tv.attributes())?
+                let frames: Vec<Frame> = Vec.with_capacity<Frame>(tv.num_frames.to_u64())
+                let fit: FrameIter = tv.frames()
+                loop {
+                    let .Some(fv) = fit.next() else { break }
+                    let fdict: VoxDict = VoxDict.from_iter(fv.attributes)?
+                    frames.push(Frame { attributes: fdict })
+                }
+                scenes.push(.Transform {
+                    node_id: tv.node_id,
+                    attributes: attrs,
+                    child: tv.child_id,
+                    reserved_id: tv.reserved_id,
+                    layer_id: tv.layer_id,
+                    frames,
+                })
+            }
+            .NGrp => {
+                let gv: GroupNodeView = chunk.as_group_node()?
+                let attrs: VoxDict = VoxDict.from_iter(gv.attributes())?
+                let children: Vec<u32> = Vec.with_capacity<u32>(gv.num_children.to_u64())
+                let cit: ChildIdIter = gv.children()
+                loop {
+                    let .Some(cid) = cit.next() else { break }
+                    children.push(cid)
+                }
+                scenes.push(.Group {
+                    node_id: gv.node_id,
+                    attributes: attrs,
+                    children,
+                })
+            }
+            .NShp => {
+                let sv: ShapeNodeView = chunk.as_shape_node()?
+                let attrs: VoxDict = VoxDict.from_iter(sv.attributes())?
+                let smodels: Vec<ShapeModel> = Vec.with_capacity<ShapeModel>(sv.num_models.to_u64())
+                let mit: ShapeModelIter = sv.models()
+                loop {
+                    let .Some(smv) = mit.next() else { break }
+                    let mdict: VoxDict = VoxDict.from_iter(smv.attributes)?
+                    smodels.push(ShapeModel { model_id: smv.model_id, attributes: mdict })
+                }
+                scenes.push(.Shape {
+                    node_id: sv.node_id,
+                    attributes: attrs,
+                    models: smodels,
+                })
+            }
+            .Layr => {
+                let lv: LayerView = chunk.as_layer()?
+                let attrs: VoxDict = VoxDict.from_iter(lv.attributes)?
+                layers.push(Layer { id: lv.id, attributes: attrs, reserved_id: lv.reserved_id })
+            }
+            .RObj => {
+                let rv: RenderObjectView = chunk.as_render_object()?
+                let attrs: VoxDict = VoxDict.from_iter(rv.attributes)?
+                render_objects.push(RenderObject { attributes: attrs })
+            }
+            .RCam => {
+                let cv: CameraView = chunk.as_camera()?
+                let attrs: VoxDict = VoxDict.from_iter(cv.attributes)?
+                cameras.push(Camera { id: cv.id, attributes: attrs })
+            }
+            .Note => {
+                let nit: NoteIter = chunk.as_note()?
+                loop {
+                    let .Some(nb) = nit.next() else { break }
+                    let s: str = std.text.from_utf8_slice(nb) catch {
+                        std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+                    }
+                    notes.push(s)
+                }
+            }
+            .Main | .Unknown => {
+                unknown_chunk_count += 1u32
+            }
+        }
+    }
+
+    VoxScene {
+        version: view.version,
+        pack_count,
+        models,
+        palette,
+        has_custom_palette,
+        index_map,
+        has_custom_index_map,
+        materials,
+        legacy_materials,
+        scenes,
+        layers,
+        render_objects,
+        cameras,
+        notes,
+        unknown_chunk_count,
+    }
+}

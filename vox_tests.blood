@@ -1,0 +1,768 @@
+/// Comprehensive unit tests for `dot_vox` covering every official MagicaVoxel `.vox`
+/// chunk (`MAIN`, `PACK`, `SIZE`, `XYZI`, `RGBA`, `MATT`, `MATL`, `nTRN`, `nGRP`, `nSHP`,
+/// `LAYR`, `rOBJ`, `rCAM`, `NOTE`, `IMAP`), official default palette & index map,
+/// all 48 Signed Permutation Matrices (`_r`), `VoxView` zero-alloc reader, `VoxScene` AST,
+/// `VoxWriter` round-trip encoding, and all error paths.
+namespace dot_vox
+
+priv fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    let diff: f32 = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn make_dict_1(k: str, v: str) -> VoxDict {
+    let d: VoxDict = VoxDict.new()
+    d.insert(k, v)
+    d
+}
+
+priv fn make_dict_2(k1: str, v1: str, k2: str, v2: str) -> VoxDict {
+    let d: VoxDict = VoxDict.new()
+    d.insert(k1, v1)
+    d.insert(k2, v2)
+    d
+}
+
+priv fn build_full_v200_scene_bytes() -> Vec<u8> fails { VoxError } {
+    let w: VoxWriter = VoxWriter.v200()
+    w.write_pack(2u32)?
+
+    let v0: [Voxel; 4] = [
+        Voxel { x: 0u8, y: 0u8, z: 0u8, i: 225u8 },
+        Voxel { x: 0u8, y: 1u8, z: 1u8, i: 215u8 },
+        Voxel { x: 1u8, y: 0u8, z: 1u8, i: 235u8 },
+        Voxel { x: 1u8, y: 1u8, z: 0u8, i: 5u8 },
+    ]
+    w.write_model(Size { x: 2u32, y: 2u32, z: 2u32 }, v0)?
+
+    let v1: [Voxel; 2] = [
+        Voxel { x: 3u8, y: 4u8, z: 5u8, i: 0u8 },
+        Voxel { x: 7u8, y: 8u8, z: 9u8, i: 254u8 },
+    ]
+    w.write_model(Size { x: 8u32, y: 10u32, z: 12u32 }, v1)?
+
+    // Scene graph: 0: root nTRN -> 1: nGRP -> [2, 4]
+    let f_root: [Frame; 1] = [Frame.empty()]
+    w.write_transform(0u32, VoxDict.new(), 1u32, -1i32, 0xFFFF_FFFFu32, f_root)?
+    w.write_group(1u32, make_dict_1("_name", "world"), [2u32, 4u32])?
+
+    let f2a: VoxDict = make_dict_2("_t", "0 0 1", "_r", "4")
+    f2a.insert("_f", "0")
+    let f2b: VoxDict = make_dict_2("_t", "-10 25 -3", "_r", "105")
+    f2b.insert("_f", "12")
+    let f2: [Frame; 2] = [Frame { attributes: f2a }, Frame { attributes: f2b }]
+    w.write_transform(2u32, make_dict_1("_name", "cube"), 3u32, -1i32, 0u32, f2)?
+
+    let sm3: [ShapeModel; 1] = [ShapeModel { model_id: 0u32, attributes: make_dict_1("_f", "0") }]
+    w.write_shape(3u32, VoxDict.new(), sm3)?
+
+    let f4: [Frame; 1] = [Frame { attributes: make_dict_1("_t", "16 -8 4") }]
+    w.write_transform(4u32, VoxDict.new(), 5u32, -1i32, 1u32, f4)?
+
+    let sm5: [ShapeModel; 2] = [
+        ShapeModel { model_id: 0u32, attributes: make_dict_1("_f", "0") },
+        ShapeModel { model_id: 1u32, attributes: make_dict_1("_f", "5") },
+    ]
+    w.write_shape(5u32, VoxDict.new(), sm5)?
+
+    // Layers
+    let l0_attr: VoxDict = make_dict_2("_name", "base", "_color", "255 128 64")
+    w.write_layer(Layer { id: 0u32, attributes: l0_attr, reserved_id: -1i32 })?
+    let l1_attr: VoxDict = make_dict_2("_name", "props", "_hidden", "1")
+    w.write_layer(Layer { id: 1u32, attributes: l1_attr, reserved_id: -1i32 })?
+
+    // Custom palette (tweaked from default)
+    let pal: Vec<Color> = default_palette_vec()
+    pal[0u64] = Color { r: 12u8, g: 34u8, b: 56u8, a: 255u8 }
+    pal[254u64] = Color { r: 250u8, g: 240u8, b: 230u8, a: 128u8 }
+    w.write_palette(pal.view_of())?
+
+    // Custom IMAP (reversed)
+    let imap: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let ii: u64 = 0u64
+    while ii < 256u64 {
+        imap.push((255u64 - ii).to_u8())
+        ii += 1u64
+    }
+    w.write_index_map(imap.view_of())?
+
+    // MATL materials (metal, glass, emit, cloud)
+    let m1_props: VoxDict = VoxDict.new()
+    m1_props.insert("_type", "_metal")
+    m1_props.insert("_weight", "0.75")
+    m1_props.insert("_rough", "0.25")
+    m1_props.insert("_spec", "0.8")
+    m1_props.insert("_sp", "0.8")
+    m1_props.insert("_ior", "0.3")
+    m1_props.insert("_ri", "1.3")
+    m1_props.insert("_metal", "0.9")
+    m1_props.insert("_plastic", "1")
+    w.write_material(Material { id: 1u32, properties: m1_props })?
+
+    let m2_props: VoxDict = VoxDict.new()
+    m2_props.insert("_type", "_emit")
+    m2_props.insert("_weight", "1")
+    m2_props.insert("_emit", "0.6")
+    m2_props.insert("_flux", "3")
+    m2_props.insert("_ldr", "0.2")
+    m2_props.insert("_att", "0.15")
+    m2_props.insert("_g", "0.5")
+    m2_props.insert("_alpha", "0.9")
+    m2_props.insert("_trans", "0.4")
+    m2_props.insert("_d", "0.05")
+    m2_props.insert("_media", "1")
+    m2_props.insert("_media_type", "scatter")
+    w.write_material(Material { id: 2u32, properties: m2_props })?
+
+    // Legacy MATT material (all 7 float properties + bit 7 isTotalPower)
+    let lm: LegacyMaterial = LegacyMaterial.new(
+        7i32,
+        .Glass,
+        0.5f32,
+        .Some(0.1f32),
+        .Some(0.2f32),
+        .Some(0.3f32),
+        .Some(1.5f32),
+        .Some(0.4f32),
+        .Some(2.0f32),
+        .Some(0.75f32),
+        true,
+    )
+    w.write_legacy_material(lm)?
+
+    // rOBJ, rCAM, NOTE, plus unknown extension chunk ("rLIT")
+    w.write_render_object(RenderObject { attributes: make_dict_2("_type", "_inf", "_i", "0.7") })?
+    let cam_d: VoxDict = make_dict_2("_mode", "pers", "_fov", "45")
+    cam_d.insert("_radius", "12.5")
+    w.write_camera(Camera { id: 0i32, attributes: cam_d })?
+    w.write_notes(["NOTE", "Steel", "Neon"])?
+    w.write_raw_chunk([0x72u8, 0x4Cu8, 0x49u8, 0x54u8], [1u8, 2u8, 3u8, 4u8])?
+
+    w.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Default Palette, Color & Index Map Verification
+// ---------------------------------------------------------------------------
+
+test "default_palette_matches_official_magicavoxel_spec" {
+    let p: PaletteView = PaletteView.default_palette()
+    assert !p.is_custom()
+    // Index 0 (file color 1): pure white
+    assert p.color_at(0u8) == Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    assert p.color_for_wire_index(1u8) == Color { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    // Index 1: (255, 255, 204, 255)
+    assert p.color_at(1u8) == Color { r: 255u8, g: 255u8, b: 204u8, a: 255u8 }
+    // Index 5: pure yellow (255, 255, 0, 255)
+    assert p.color_at(5u8) == Color { r: 255u8, g: 255u8, b: 0u8, a: 255u8 }
+    // Primary red/green/blue ramp peaks (215, 225, 235)
+    assert p.color_at(215u8) == Color { r: 238u8, g: 0u8, b: 0u8, a: 255u8 }
+    assert p.color_at(225u8) == Color { r: 0u8, g: 238u8, b: 0u8, a: 255u8 }
+    assert p.color_at(235u8) == Color { r: 0u8, g: 0u8, b: 238u8, a: 255u8 }
+    // Grayscale tail + unused slot 255
+    assert p.color_at(253u8) == Color { r: 34u8, g: 34u8, b: 34u8, a: 255u8 }
+    assert p.color_at(254u8) == Color { r: 17u8, g: 17u8, b: 17u8, a: 255u8 }
+    assert p.color_at(255u8) == Color { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+
+    let pv: Vec<Color> = default_palette_vec()
+    assert pv.len() == 256u64
+    assert pv[0u64].to_rgba_u32() == 0xFFFF_FFFFu32
+    assert pv[255u64].to_rgba_u32() == 0x0000_0000u32
+
+    let im: IndexMapView = IndexMapView.default_map()
+    assert !im.is_custom()
+    assert im.get(0u8) == 1u8
+    assert im.get(1u8) == 2u8
+    assert im.get(254u8) == 255u8
+    assert im.get(255u8) == 0u8
+}
+
+test "color_and_voxel_wire_conversions" {
+    let c: Color = Color.from_bytes([10u8, 20u8, 30u8, 40u8])
+    assert c.to_bytes() == [10u8, 20u8, 30u8, 40u8]
+    assert Color.from_rgba_u32(c.to_rgba_u32()) == c
+
+    let v1: Voxel = Voxel.from_wire(3u8, 4u8, 5u8, 1u8)
+    assert v1 == Voxel { x: 3u8, y: 4u8, z: 5u8, i: 0u8 }
+    assert v1.wire_color_index() == 1u8
+
+    let v2: Voxel = Voxel.from_wire(0u8, 0u8, 0u8, 255u8)
+    assert v2.i == 254u8
+    assert v2.wire_color_index() == 255u8
+
+    // Wire color 0 saturates safely to 0 (matching dot_vox::model::parse_voxel)
+    let v0: Voxel = Voxel.from_wire(1u8, 2u8, 3u8, 0u8)
+    assert v0.i == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 2. Canonical Chunk Wire Vectors (Matching dot_vox 5.2.0 Test Fixtures)
+// ---------------------------------------------------------------------------
+
+test "parse_canonical_size_xyzi_matl_wire_chunks" {
+    // SIZE (24, 24, 24)
+    let size_chunk: [u8; 24] = [
+        0x53u8, 0x49u8, 0x5Au8, 0x45u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8,
+        0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let it_s: VoxChunkIter = VoxChunkIter.new(size_chunk)
+    let .Some(cs) = it_s.next()? else { assert false; return }
+    assert cs.header.kind == .Size
+    assert cs.as_size()? == Size { x: 24u32, y: 24u32, z: 24u32 }
+    assert it_s.next()? is .None
+
+    // XYZI with 4 voxels (wire color indices 226, 216, 236, 6 -> 0-based 225, 215, 235, 5)
+    let xyzi_chunk: [u8; 32] = [
+        0x58u8, 0x59u8, 0x5Au8, 0x49u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0xE2u8, 0x00u8, 0x01u8, 0x01u8, 0xD8u8,
+        0x01u8, 0x00u8, 0x01u8, 0xECu8, 0x01u8, 0x01u8, 0x00u8, 0x06u8,
+    ]
+    let it_v: VoxChunkIter = VoxChunkIter.new(xyzi_chunk)
+    let .Some(cv) = it_v.next()? else { assert false; return }
+    assert cv.header.kind == .Xyzi
+    let vit: VoxelIter = cv.as_voxels()?
+    assert vit.len() == 4u32
+    assert vit.get(0u32) == .Some(Voxel { x: 0u8, y: 0u8, z: 0u8, i: 225u8 })
+    assert vit.get(1u32) == .Some(Voxel { x: 0u8, y: 1u8, z: 1u8, i: 215u8 })
+    assert vit.get(2u32) == .Some(Voxel { x: 1u8, y: 0u8, z: 1u8, i: 235u8 })
+    assert vit.get(3u32) == .Some(Voxel { x: 1u8, y: 1u8, z: 0u8, i: 5u8 })
+    assert vit.get(4u32) is .None
+
+    // MATL payload (id=0, 5 entries: _type=_diffuse, _weight=1, _rough=0.1, _spec=0.5, _ior=0.3)
+    let matl_payload: [u8; 93] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x5Fu8, 0x74u8, 0x79u8, 0x70u8,
+        0x65u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x5Fu8, 0x64u8, 0x69u8,
+        0x66u8, 0x66u8, 0x75u8, 0x73u8, 0x65u8, 0x07u8, 0x00u8, 0x00u8,
+        0x00u8, 0x5Fu8, 0x77u8, 0x65u8, 0x69u8, 0x67u8, 0x68u8, 0x74u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0x06u8, 0x00u8, 0x00u8,
+        0x00u8, 0x5Fu8, 0x72u8, 0x6Fu8, 0x75u8, 0x67u8, 0x68u8, 0x03u8,
+        0x00u8, 0x00u8, 0x00u8, 0x30u8, 0x2Eu8, 0x31u8, 0x05u8, 0x00u8,
+        0x00u8, 0x00u8, 0x5Fu8, 0x73u8, 0x70u8, 0x65u8, 0x63u8, 0x03u8,
+        0x00u8, 0x00u8, 0x00u8, 0x30u8, 0x2Eu8, 0x35u8, 0x04u8, 0x00u8,
+        0x00u8, 0x00u8, 0x5Fu8, 0x69u8, 0x6Fu8, 0x72u8, 0x03u8, 0x00u8,
+        0x00u8, 0x00u8, 0x30u8, 0x2Eu8, 0x33u8,
+    ]
+    let full_matl: std.bytes.Bytes = std.bytes.Bytes.new()
+    full_matl.push_bytes(CHUNK_MATL)
+    full_matl.push_u32_le(93u32)
+    full_matl.push_u32_le(0u32)
+    full_matl.push_bytes(matl_payload)
+    let it_m: VoxChunkIter = VoxChunkIter.new(full_matl.view_of())
+    let .Some(cm) = it_m.next()? else { assert false; return }
+    let mv: MaterialView = cm.as_material()?
+    assert mv.id == 0u32
+    assert mv.properties.len() == 5u32
+    assert mv.material_type_bytes() is .Some(mt) && slice_eq(mt, "_diffuse")
+    assert mv.weight() is .Some(w) && f32_near(w, 1.0f32, 0.0001f32)
+    assert mv.roughness() is .Some(r) && f32_near(r, 0.1f32, 0.0001f32)
+    assert mv.spec() is .Some(sp) && f32_near(sp, 0.5f32, 0.0001f32)
+    assert mv.refractive_index() is .Some(ior) && f32_near(ior, 0.3f32, 0.0001f32)
+}
+
+test "legacy_matt_all_types_and_bit7_no_float_payload" {
+    let w: VoxWriter = VoxWriter.v150()
+    // Diffuse with no property bits
+    w.write_legacy_material(LegacyMaterial.new(
+        1i32, .Diffuse, 1.0f32, .None, .None, .None, .None, .None, .None, .None, false,
+    ))?
+    // Metal with roughness + specular only
+    w.write_legacy_material(LegacyMaterial.new(
+        2i32, .Metal, 0.8f32, .None, .Some(0.25f32), .Some(0.9f32), .None, .None, .None, .None, false,
+    ))?
+    // Emissive with power + bit 7 isTotalPower (must NOT read an extra float for bit 7!)
+    w.write_legacy_material(LegacyMaterial.new(
+        3i32, .Emissive, 0.6f32, .None, .None, .None, .None, .None, .Some(4.0f32), .None, true,
+    ))?
+    let raw: Vec<u8> = w.finish()?
+    let sc: VoxScene = VoxScene.parse(raw.view_of())?
+    assert sc.legacy_materials.len() == 3u64
+
+    assert sc.legacy_materials[0u64].material_type == .Diffuse
+    assert sc.legacy_materials[0u64].property_bits == 0u32
+    assert !sc.legacy_materials[0u64].is_total_power()
+
+    assert sc.legacy_materials[1u64].material_type == .Metal
+    assert sc.legacy_materials[1u64].roughness() is .Some(r) && f32_near(r, 0.25f32, 0.0001f32)
+    assert sc.legacy_materials[1u64].specular() is .Some(s) && f32_near(s, 0.9f32, 0.0001f32)
+    assert sc.legacy_materials[1u64].plastic() is .None
+    assert sc.legacy_materials[1u64].ior() is .None
+
+    assert sc.legacy_materials[2u64].material_type == .Emissive
+    assert sc.legacy_materials[2u64].power() is .Some(pw) && f32_near(pw, 4.0f32, 0.0001f32)
+    assert sc.legacy_materials[2u64].glow() is .None
+    assert sc.legacy_materials[2u64].is_total_power()
+}
+
+test "vox_dict_insert_overwrite_and_duplicate" {
+    let d: VoxDict = VoxDict.new()
+    assert d.is_empty()
+    d.insert("_type", "_diffuse")
+    d.insert("_weight", "0.5")
+    assert d.len() == 2u64
+    assert d.contains("_type")
+    assert !d.contains("_missing")
+    d.insert("_weight", "1")
+    assert d.len() == 2u64
+    assert d.get("_weight") == .Some("1")
+
+    let d2: VoxDict = d.duplicate()
+    d2.insert("_rough", "0.2")
+    assert d.len() == 2u64
+    assert d2.len() == 3u64
+}
+
+test "nested_riff_chunk_children_traversal" {
+    // Construct a custom container chunk "CUST" with a nested "SIZE" child inside MAIN
+    let size_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    size_chunk.push_bytes(CHUNK_SIZE)
+    size_chunk.push_u32_le(12u32)
+    size_chunk.push_u32_le(0u32)
+    size_chunk.push_u32_le(5u32)
+    size_chunk.push_u32_le(6u32)
+    size_chunk.push_u32_le(7u32)
+
+    let cust_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    cust_chunk.push_bytes([0x43u8, 0x55u8, 0x53u8, 0x54u8]) // "CUST"
+    cust_chunk.push_u32_le(2u32)
+    cust_chunk.push_u32_le(size_chunk.len().to_u32())
+    cust_chunk.push_byte(0xAAu8)
+    cust_chunk.push_byte(0xBBu8)
+    cust_chunk.push_bytes(size_chunk.view_of())
+
+    let file: std.bytes.Bytes = std.bytes.Bytes.new()
+    file.push_bytes(VOX_MAGIC)
+    file.push_u32_le(VOX_VERSION_200)
+    file.push_bytes(CHUNK_MAIN)
+    file.push_u32_le(0u32)
+    file.push_u32_le(cust_chunk.len().to_u32())
+    file.push_bytes(cust_chunk.view_of())
+
+    let view: VoxView = VoxView.parse(file.view_of())?
+    let it: VoxChunkIter = view.chunks()
+    let .Some(outer) = it.next()? else { assert false; return }
+    assert outer.header.kind == .Unknown
+    assert outer.content.len() == 2u64
+    let inner_it: VoxChunkIter = outer.children_iter()
+    let .Some(inner) = inner_it.next()? else { assert false; return }
+    assert inner.header.kind == .Size
+    assert inner.as_size()? == Size { x: 5u32, y: 6u32, z: 7u32 }
+    assert inner_it.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full v200 Scene Graph, Materials, Layers, rOBJ, rCAM, NOTE, MATT, IMAP
+// ---------------------------------------------------------------------------
+
+test "full_v200_scene_write_parse_roundtrip" {
+    let raw: Vec<u8> = build_full_v200_scene_bytes()?
+    let s1: VoxScene = VoxScene.parse(raw.view_of())?
+
+    assert s1.version == VOX_VERSION_200
+    assert s1.pack_count == .Some(2u32)
+    assert s1.models.len() == 2u64
+    assert s1.models[0u64].size == Size { x: 2u32, y: 2u32, z: 2u32 }
+    assert s1.models[0u64].voxels.len() == 4u64
+    assert s1.models[0u64].num_vox_bytes() == 56u64
+    assert s1.models[1u64].voxels[1u64] == Voxel { x: 7u8, y: 8u8, z: 9u8, i: 254u8 }
+
+    assert s1.has_custom_palette
+    assert s1.palette[0u64] == Color { r: 12u8, g: 34u8, b: 56u8, a: 255u8 }
+    assert s1.palette[254u64] == Color { r: 250u8, g: 240u8, b: 230u8, a: 128u8 }
+
+    assert s1.has_custom_index_map
+    assert s1.index_map[0u64] == 255u8
+    assert s1.index_map[255u64] == 0u8
+
+    // Scene nodes
+    assert s1.scenes.len() == 6u64
+    match s1.scenes[2u64] {
+        .Transform { node_id, child, layer_id, frames, .. } => {
+            assert node_id == 2u32
+            assert child == 3u32
+            assert layer_id == 0u32
+            assert frames.len() == 2u64
+            assert frames[0u64].position() == .Some(Position { x: 0i32, y: 0i32, z: 1i32 })
+            assert frames[0u64].orientation() == .Some(ROTATION_IDENTITY)
+            assert frames[0u64].frame_index() == .Some(0u32)
+            assert frames[1u64].position() == .Some(Position { x: -10i32, y: 25i32, z: -3i32 })
+            assert frames[1u64].orientation() == .Some(Rotation { raw: 105u8 })
+            assert frames[1u64].frame_index() == .Some(12u32)
+        }
+        _ => assert false,
+    }
+    match s1.scenes[5u64] {
+        .Shape { node_id, models, .. } => {
+            assert node_id == 5u32
+            assert models.len() == 2u64
+            assert models[1u64].model_id == 1u32
+            assert models[1u64].frame_index() == .Some(5u32)
+        }
+        _ => assert false,
+    }
+
+    // Layers
+    assert s1.layers.len() == 2u64
+    assert s1.layers[0u64].name() == .Some("base")
+    assert !s1.layers[0u64].is_hidden()
+    assert s1.layers[0u64].color() == .Some(Color { r: 255u8, g: 128u8, b: 64u8, a: 0u8 })
+    assert s1.layers[1u64].is_hidden()
+
+    // MATL
+    assert s1.materials.len() == 2u64
+    assert s1.materials[0u64].material_type() == .Some("_metal")
+    assert s1.materials[0u64].metalness() is .Some(m) && f32_near(m, 0.9f32, 0.0001f32)
+    assert s1.materials[0u64].plastic() is .Some(pl) && f32_near(pl, 1.0f32, 0.0001f32)
+    assert s1.materials[0u64].ri() is .Some(ri) && f32_near(ri, 1.3f32, 0.0001f32)
+    assert s1.materials[1u64].material_type() == .Some("_emit")
+    assert s1.materials[1u64].emission() is .Some(em) && f32_near(em, 0.6f32, 0.0001f32)
+    assert s1.materials[1u64].radiant_flux() is .Some(fl) && f32_near(fl, 3.0f32, 0.0001f32)
+    assert s1.materials[1u64].low_dynamic_range_scale() is .Some(ldr) && f32_near(ldr, 0.2f32, 0.0001f32)
+    assert s1.materials[1u64].attenuation() is .Some(att) && f32_near(att, 0.15f32, 0.0001f32)
+    assert s1.materials[1u64].phase() is .Some(ph) && f32_near(ph, 0.5f32, 0.0001f32)
+    assert s1.materials[1u64].opacity() is .Some(op) && f32_near(op, 0.9f32, 0.0001f32)
+    assert s1.materials[1u64].transparency() is .Some(tr) && f32_near(tr, 0.4f32, 0.0001f32)
+    assert s1.materials[1u64].density() is .Some(dn) && f32_near(dn, 0.05f32, 0.0001f32)
+    assert s1.materials[1u64].media() is .Some(md) && f32_near(md, 1.0f32, 0.0001f32)
+    assert s1.materials[1u64].media_type() == .Some("scatter")
+
+    // Legacy MATT
+    assert s1.legacy_materials.len() == 1u64
+    let lm: LegacyMaterial = s1.legacy_materials[0u64]
+    assert lm.id == 7i32
+    assert lm.material_type == .Glass
+    assert f32_near(lm.weight, 0.5f32, 0.0001f32)
+    assert lm.is_total_power()
+    assert lm.ior() is .Some(ior) && f32_near(ior, 1.5f32, 0.0001f32)
+    assert lm.glow() is .Some(gl) && f32_near(gl, 0.75f32, 0.0001f32)
+
+    // rOBJ, rCAM, NOTE, unknown
+    assert s1.render_objects.len() == 1u64
+    assert s1.render_objects[0u64].object_type() == .Some("_inf")
+    assert s1.cameras.len() == 1u64
+    assert s1.cameras[0u64].mode() == .Some("pers")
+    assert s1.cameras[0u64].fov() is .Some(fv) && f32_near(fv, 45.0f32, 0.0001f32)
+    assert s1.cameras[0u64].radius() is .Some(rd) && f32_near(rd, 12.5f32, 0.0001f32)
+    assert s1.notes.len() == 3u64
+    assert s1.notes[1u64] == "Steel"
+    assert s1.unknown_chunk_count == 1u32
+
+    // Re-encode via VoxScene.write_vox and verify exact AST equality (except unknown_chunk_count = 0)
+    let raw2: Vec<u8> = s1.write_vox()?
+    let s2: VoxScene = VoxScene.parse(raw2.view_of())?
+    assert s2.version == s1.version
+    assert s2.pack_count == s1.pack_count
+    assert s2.models == s1.models
+    assert s2.palette == s1.palette
+    assert s2.index_map == s1.index_map
+    assert s2.materials == s1.materials
+    assert s2.legacy_materials == s1.legacy_materials
+    assert s2.scenes == s1.scenes
+    assert s2.layers == s1.layers
+    assert s2.render_objects == s1.render_objects
+    assert s2.cameras == s1.cameras
+    assert s2.notes == s1.notes
+    assert s2.unknown_chunk_count == 0u32
+}
+
+test "v150_minimal_without_palette_uses_default_palette" {
+    let w: VoxWriter = VoxWriter.v150()
+    w.write_model(Size { x: 1u32, y: 1u32, z: 1u32 }, [Voxel { x: 0u8, y: 0u8, z: 0u8, i: 5u8 }])?
+    let bytes: Vec<u8> = w.finish()?
+
+    let view: VoxView = VoxView.parse(bytes.view_of())?
+    assert view.version == VOX_VERSION_150
+    let pal: PaletteView = view.palette()?
+    assert !pal.is_custom()
+    assert pal.color_at(5u8) == Color { r: 255u8, g: 255u8, b: 0u8, a: 255u8 }
+
+    let mit: ModelViewIter = view.models()
+    let .Some(m0) = mit.next()? else { assert false; return }
+    assert m0.size == Size { x: 1u32, y: 1u32, z: 1u32 }
+    assert m0.voxels.len() == 1u32
+    assert m0.voxels.get(0u32) == .Some(Voxel { x: 0u8, y: 0u8, z: 0u8, i: 5u8 })
+    assert mit.next()? is .None
+
+    let scene: VoxScene = VoxScene.parse(bytes.view_of())?
+    assert !scene.has_custom_palette
+    assert !scene.has_custom_index_map
+    assert scene.palette.len() == 256u64
+    assert scene.palette[5u64] == Color { r: 255u8, g: 255u8, b: 0u8, a: 255u8 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exhaustive Signed Permutation Matrix Rotation Tests (All 48 Elements)
+// ---------------------------------------------------------------------------
+
+priv fn quat_to_cols(q: [f32; 4], sc: [f32; 3]) -> [[f32; 3]; 3] {
+    let x: f32 = q[0u64]
+    let y: f32 = q[1u64]
+    let z: f32 = q[2u64]
+    let w: f32 = q[3u64]
+
+    let x2: f32 = x + x
+    let y2: f32 = y + y
+    let z2: f32 = z + z
+    let xx: f32 = x * x2
+    let xy: f32 = x * y2
+    let xz: f32 = x * z2
+    let yy: f32 = y * y2
+    let yz: f32 = y * z2
+    let zz: f32 = z * z2
+    let wx: f32 = w * x2
+    let wy: f32 = w * y2
+    let wz: f32 = w * z2
+
+    [
+        [(1.0f32 - (yy + zz)) * sc[0u64], (xy + wz) * sc[0u64], (xz - wy) * sc[0u64]],
+        [(xy - wz) * sc[1u64], (1.0f32 - (xx + zz)) * sc[1u64], (yz + wx) * sc[1u64]],
+        [(xz + wy) * sc[2u64], (yz - wx) * sc[2u64], (1.0f32 - (xx + yy)) * sc[2u64]],
+    ]
+}
+
+test "rotation_all_48_valid_bytes_quat_scale_and_determinant" {
+    let perms: [u8; 6] = [0x04u8, 0x08u8, 0x09u8, 0x01u8, 0x02u8, 0x06u8]
+    let proper_count: u32 = 0u32
+    let reflect_count: u32 = 0u32
+
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        let sign: u8 = 0u8
+        while sign < 8u8 {
+            let b: u8 = perms[pi] | (sign << 4u8)
+            let rot: Rotation = Rotation.from_byte(b)?
+            assert rot.to_byte() == b
+
+            // Determinant: 24 proper rotations (+1), 24 reflections (-1)
+            let det: i8 = rot.determinant()
+            if det == 1i8 { proper_count += 1u32 } else { reflect_count += 1u32 }
+
+            // Reconstruct matrix from (quat, scale) and compare with to_cols_f32
+            let (q, sc) = rot.to_quat_scale()
+            let recon: [[f32; 3]; 3] = quat_to_cols(q, sc)
+            let expected: [[f32; 3]; 3] = rot.to_cols_f32()
+            let c: u64 = 0u64
+            while c < 3u64 {
+                let r: u64 = 0u64
+                while r < 3u64 {
+                    assert f32_near(recon[c][r], expected[c][r], 0.0001f32)
+                    r += 1u64
+                }
+                c += 1u64
+            }
+
+            // Matrix i8 transpose == cols f32
+            let mi: [[i8; 3]; 3] = rot.to_matrix_i8()
+            let row: u64 = 0u64
+            while row < 3u64 {
+                let col: u64 = 0u64
+                while col < 3u64 {
+                    assert f32_near(mi[row][col].to_f32(), expected[col][row], 0.0001f32)
+                    col += 1u64
+                }
+                row += 1u64
+            }
+
+            // Identity multiplication laws
+            assert rot.mul(ROTATION_IDENTITY) == rot
+            assert ROTATION_IDENTITY.mul(rot) == rot
+
+            sign += 1u8
+        }
+        pi += 1u64
+    }
+    assert proper_count == 24u32
+    assert reflect_count == 24u32
+}
+
+test "rotation_mul_exhaustive_48x48_matches_matrix_product" {
+    let perms: [u8; 6] = [0x04u8, 0x08u8, 0x09u8, 0x01u8, 0x02u8, 0x06u8]
+    let valid: Vec<Rotation> = Vec.with_capacity<Rotation>(48u64)
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        let s: u8 = 0u8
+        while s < 8u8 {
+            valid.push(Rotation.from_byte(perms[pi] | (s << 4u8))?)
+            s += 1u8
+        }
+        pi += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < 48u64 {
+        let a: Rotation = valid[i]
+        let ma: [[i8; 3]; 3] = a.to_matrix_i8()
+        let j: u64 = 0u64
+        while j < 48u64 {
+            let b: Rotation = valid[j]
+            let mb: [[i8; 3]; 3] = b.to_matrix_i8()
+            let prod: Rotation = a.mul(b)
+            let mp: [[i8; 3]; 3] = prod.to_matrix_i8()
+
+            let r: u64 = 0u64
+            while r < 3u64 {
+                let c: u64 = 0u64
+                while c < 3u64 {
+                    let sum: i8 = ma[r][0u64] * mb[0u64][c]
+                        + ma[r][1u64] * mb[1u64][c]
+                        + ma[r][2u64] * mb[2u64][c]
+                    assert mp[r][c] == sum
+                    c += 1u64
+                }
+                r += 1u64
+            }
+
+            // Apply to sample vector (3, -5, 7) matches sequential apply
+            let p1: Position = b.apply_i32(3i32, -5i32, 7i32)
+            let p2: Position = a.apply_i32(p1.x, p1.y, p1.z)
+            let p3: Position = prod.apply_i32(3i32, -5i32, 7i32)
+            assert p2 == p3
+
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "rotation_rejects_invalid_bytes" {
+    let bad: [u8; 7] = [0x00u8, 0x05u8, 0x0Au8, 0x03u8, 0x0Cu8, 0x0Fu8, 0x84u8]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let res: Result<Rotation, VoxError> = try Rotation.from_byte(bad[i])
+        match res {
+            .Err(VoxError.InvalidRotation { raw }) => assert raw == bad[i],
+            _ => assert false,
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Error Paths & Edge Cases (Explicit Result Assertions)
+// ---------------------------------------------------------------------------
+
+test "error_handling_header_and_chunk_bounds" {
+    // Truncated header
+    let r1: Result<VoxView, VoxError> = try VoxView.parse([0x56u8, 0x4Fu8, 0x58u8])
+    assert r1 is .Err(VoxError.Truncated { .. })
+
+    // Bad magic ("NOPE")
+    let r2: Result<VoxView, VoxError> = try VoxView.parse([
+        0x4Eu8, 0x4Fu8, 0x50u8, 0x45u8, 0x96u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Du8, 0x41u8, 0x49u8, 0x4Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ])
+    assert r2 is .Err(VoxError.InvalidMagic { .. })
+
+    // Bad MAIN chunk ID ("NOPE")
+    let r3: Result<VoxView, VoxError> = try VoxView.parse([
+        0x56u8, 0x4Fu8, 0x58u8, 0x20u8, 0x96u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Eu8, 0x4Fu8, 0x50u8, 0x45u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ])
+    assert r3 is .Err(VoxError.InvalidMainChunk { .. })
+
+    // Out-of-bounds MAIN children_size
+    let r4: Result<VoxView, VoxError> = try VoxView.parse([
+        0x56u8, 0x4Fu8, 0x58u8, 0x20u8, 0x96u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Du8, 0x41u8, 0x49u8, 0x4Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xFFu8, 0x00u8, 0x00u8, 0x00u8,
+    ])
+    assert r4 is .Err(VoxError.ChunkOutOfBounds { .. })
+}
+
+test "error_handling_dict_voxel_matt_and_writer" {
+    // Invalid UTF-8 inside DICT
+    let bad_utf8: [u8; 20] = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0xFFu8, 0xFEu8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x31u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r_utf8: Result<ParsedDict, VoxError> = try DictIter.parse_at(bad_utf8, 0u64)
+    assert r_utf8 is .Err(VoxError.InvalidUtf8 { .. })
+
+    // Malicious huge DICT count (DoS allocation bomb guard)
+    let bomb_dict: [u8; 8] = [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8]
+    let r_bomb: Result<ParsedDict, VoxError> = try DictIter.parse_at(bomb_dict, 0u64)
+    assert r_bomb is .Err(VoxError.InvalidDictCount { .. })
+
+    // Huge XYZI voxel count guard
+    let bad_xyzi: [u8; 16] = [
+        0x58u8, 0x59u8, 0x5Au8, 0x49u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x99u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let it_x: VoxChunkIter = VoxChunkIter.new(bad_xyzi)
+    let .Some(cx) = it_x.next()? else { assert false; return }
+    let r_vx: Result<VoxelIter, VoxError> = try cx.as_voxels()
+    assert r_vx is .Err(VoxError.InvalidVoxelCount { .. })
+
+    // Invalid MATT type (raw = 99)
+    let bad_matt: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_matt.push_bytes(CHUNK_MATT)
+    bad_matt.push_u32_le(16u32)
+    bad_matt.push_u32_le(0u32)
+    bad_matt.push_u32_le(1u32)
+    bad_matt.push_u32_le(99u32)
+    bad_matt.push_u32_le(std.f32.to_bits(1.0f32))
+    bad_matt.push_u32_le(0u32)
+    let it_bm: VoxChunkIter = VoxChunkIter.new(bad_matt.view_of())
+    let .Some(cbm) = it_bm.next()? else { assert false; return }
+    let r_mt: Result<LegacyMaterial, VoxError> = try cbm.as_legacy_material()
+    assert r_mt is .Err(VoxError.InvalidMaterialType { .. })
+
+    // Truncated MATT property float values
+    let short_matt: std.bytes.Bytes = std.bytes.Bytes.new()
+    short_matt.push_bytes(CHUNK_MATT)
+    short_matt.push_u32_le(16u32)
+    short_matt.push_u32_le(0u32)
+    short_matt.push_u32_le(1u32)
+    short_matt.push_u32_le(1u32) // Metal
+    short_matt.push_u32_le(std.f32.to_bits(0.5f32))
+    short_matt.push_u32_le(MATT_PROP_ROUGHNESS | MATT_PROP_IOR) // needs 2 floats, 0 present
+    let it_sm: VoxChunkIter = VoxChunkIter.new(short_matt.view_of())
+    let .Some(csm) = it_sm.next()? else { assert false; return }
+    let r_mb: Result<LegacyMaterial, VoxError> = try csm.as_legacy_material()
+    assert r_mb is .Err(VoxError.InvalidMaterialBits { .. })
+
+    // Writer rejects voxel with i == 255, palette len != 256, imap len != 256
+    let w_bad: VoxWriter = VoxWriter.v150()
+    let r_w1: Result<(), VoxError> = try w_bad.write_model(
+        Size { x: 1u32, y: 1u32, z: 1u32 },
+        [Voxel { x: 0u8, y: 0u8, z: 0u8, i: 255u8 }],
+    )
+    assert r_w1 is .Err(VoxError.InvalidWriterInput)
+    let r_w2: Result<(), VoxError> = try w_bad.write_palette([Color { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }])
+    assert r_w2 is .Err(VoxError.InvalidWriterInput)
+    let r_w3: Result<(), VoxError> = try w_bad.write_index_map([1u8, 2u8, 3u8])
+    assert r_w3 is .Err(VoxError.InvalidWriterInput)
+}
+
+test "ascii_numeric_parsers_edge_cases" {
+    assert parse_u8_ascii("0") == .Some(0u8)
+    assert parse_u8_ascii("255") == .Some(255u8)
+    assert parse_u8_ascii("256") is .None
+    assert parse_u8_ascii("") is .None
+    assert parse_u8_ascii("-1") is .None
+
+    assert parse_i32_ascii("0") == .Some(0i32)
+    assert parse_i32_ascii("-2147483648") == .Some(-2147483648i32)
+    assert parse_i32_ascii("2147483647") == .Some(2147483647i32)
+    assert parse_i32_ascii("2147483648") is .None
+    assert parse_i32_ascii("-2147483649") is .None
+
+    assert parse_i32_triple_ascii("-12 0 42") == .Some((-12i32, 0i32, 42i32))
+    assert parse_i32_triple_ascii("1 2") is .None
+    assert parse_u8_triple_ascii("0 128 255") == .Some((0u8, 128u8, 255u8))
+    assert parse_u8_triple_ascii("0 256 0") is .None
+
+    assert parse_f32_ascii("0") is .Some(z) && f32_near(z, 0.0f32, 0.0001f32)
+    assert parse_f32_ascii("-0.389474") is .Some(v1) && f32_near(v1, -0.389474f32, 0.0001f32)
+    assert parse_f32_ascii("1.5e-2") is .Some(v2) && f32_near(v2, 0.015f32, 0.0001f32)
+    assert parse_f32_ascii("2.5E+3") is .Some(v3) && f32_near(v3, 2500.0f32, 0.01f32)
+    assert parse_f32_ascii("not_a_float") is .None
+}

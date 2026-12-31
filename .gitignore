@@ -1,0 +1,7 @@
+_upstream/
+.blood/
+*.wasm
+*.o
+*.out
+target/
+/tmp/

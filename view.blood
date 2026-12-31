@@ -1,0 +1,1317 @@
+/// Zero-allocation streaming MagicaVoxel `.vox` binary reader (`VoxView`, `VoxChunkIter`,
+/// `VoxelIter`, `DictIter`, `ModelViewIter`, and typed chunk views).
+///
+/// Every view and iterator type in this file is `@derive(Copy)` and borrows directly from the
+/// input `[u8]` slice with zero heap allocations (`@budget(max_heap_allocs: 0)` proven).
+namespace dot_vox
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc MagicaVoxel DICT Reader (`DictEntryView`, `DictIter`)
+// ---------------------------------------------------------------------------
+
+/// A single key/value pair borrowed directly from a MagicaVoxel `DICT` chunk.
+///
+/// Both `key` and `value` are guaranteed valid UTF-8 byte slices.
+@derive(Copy, Eq)
+pub struct DictEntryView {
+    pub key: [u8]
+    pub value: [u8]
+}
+
+/// True if `e.key` equals ASCII/UTF-8 string `target`.
+@inline(always)
+pub fn DictEntryView.key_eq(e: DictEntryView, target: [u8]) -> bool {
+    slice_eq(e.key, target)
+}
+
+/// Parse `e.value` as an unsigned `u8`.
+@inline(always)
+pub fn DictEntryView.value_as_u8(e: DictEntryView) -> Option<u8> {
+    parse_u8_ascii(e.value)
+}
+
+/// Parse `e.value` as an unsigned `u32`.
+@inline(always)
+pub fn DictEntryView.value_as_u32(e: DictEntryView) -> Option<u32> {
+    parse_u32_ascii(e.value)
+}
+
+/// Parse `e.value` as a signed `i32`.
+@inline(always)
+pub fn DictEntryView.value_as_i32(e: DictEntryView) -> Option<i32> {
+    parse_i32_ascii(e.value)
+}
+
+/// Parse `e.value` as an `f32`.
+@inline(always)
+pub fn DictEntryView.value_as_f32(e: DictEntryView) -> Option<f32> {
+    parse_f32_ascii(e.value)
+}
+
+/// Parse `e.value` as a 3D translation `Position` (`"x y z"`).
+@inline(always)
+pub fn DictEntryView.value_as_position(e: DictEntryView) -> Option<Position> {
+    let .Some((x, y, z)) = parse_i32_triple_ascii(e.value) else { return .None }
+    .Some(Position { x, y, z })
+}
+
+/// Parse `e.value` as a `Rotation` from its decimal `_r` byte.
+@inline(always)
+pub fn DictEntryView.value_as_rotation(e: DictEntryView) -> Option<Rotation> {
+    let .Some(b) = parse_u8_ascii(e.value) else { return .None }
+    let r: Rotation = Rotation.from_byte(b) catch {
+        VoxError.InvalidRotation { .. }
+        | VoxError.Truncated { .. }
+        | VoxError.IntegerOverflow
+        | VoxError.InvalidMagic { .. }
+        | VoxError.InvalidMainChunk { .. }
+        | VoxError.ChunkOutOfBounds { .. }
+        | VoxError.InvalidChunkLength { .. }
+        | VoxError.InvalidVoxelCount { .. }
+        | VoxError.InvalidDictCount { .. }
+        | VoxError.InvalidStringLength { .. }
+        | VoxError.InvalidUtf8 { .. }
+        | VoxError.InvalidMaterialType { .. }
+        | VoxError.InvalidMaterialBits { .. }
+        | VoxError.InvalidNodeCount { .. }
+        | VoxError.InvalidWriterInput => return .None,
+    }
+    .Some(r)
+}
+
+/// Zero-allocation iterator over a pre-validated MagicaVoxel `DICT` byte range.
+@derive(Copy)
+pub struct DictIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv total: u32
+    priv remaining: u32
+}
+
+/// Result of parsing and validating a `DICT` starting at a given byte offset.
+@derive(Copy)
+pub struct ParsedDict {
+    pub dict: DictIter
+    pub end_pos: u64
+}
+
+/// Validate a length-prefixed UTF-8 MagicaVoxel `STRING` at `pos` inside `buf`, returning its end offset.
+@inline(always)
+priv fn scan_vox_string(buf: [u8], pos: u64) -> u64 fails { VoxError } {
+    let n: u64 = buf.len()
+    if pos > n || n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: if pos <= n { n - pos } else { 0u64 } }
+    }
+    let slen: u32 = std.bytes.load_u32_le(buf, pos)
+    let s_start: u64 = pos + 4u64
+    let rem: u64 = n - s_start
+    if slen.to_u64() > rem {
+        fail .InvalidStringLength { declared: slen, remaining: rem }
+    }
+    let s_end: u64 = s_start + slen.to_u64()
+    std.bytes.validate_utf8(buf[s_start..s_end]) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: s_start + at },
+    }
+    s_end
+}
+
+/// Parse and validate a MagicaVoxel `DICT` starting at `offset` inside `buf` with zero heap allocations.
+pub fn DictIter.parse_at(buf: [u8], offset: u64) -> ParsedDict from { buf } fails { VoxError } {
+    let n: u64 = buf.len()
+    if offset > n || n - offset < 4u64 {
+        fail .Truncated { needed: 4u64, available: if offset <= n { n - offset } else { 0u64 } }
+    }
+    let count: u32 = std.bytes.load_u32_le(buf, offset)
+    let entries_start: u64 = offset + 4u64
+    let rem: u64 = n - entries_start
+    if count.to_u64() > rem / 8u64 {
+        fail .InvalidDictCount { declared: count, remaining: rem }
+    }
+    let cur: u64 = entries_start
+    let i: u32 = 0u32
+    while i < count {
+        cur = scan_vox_string(buf, cur)?
+        cur = scan_vox_string(buf, cur)?
+        i += 1u32
+    }
+    ParsedDict {
+        dict: DictIter {
+            buf,
+            pos: entries_start,
+            end: cur,
+            total: count,
+            remaining: count,
+        },
+        end_pos: cur,
+    }
+}
+
+/// Total number of key/value pairs in this `DICT`.
+@inline(always)
+pub fn DictIter.len(it: DictIter) -> u32 {
+    it.total
+}
+
+/// Number of unconsumed key/value pairs remaining.
+@inline(always)
+pub fn DictIter.remaining(it: DictIter) -> u32 {
+    it.remaining
+}
+
+/// True if this `DICT` has no entries.
+@inline(always)
+pub fn DictIter.is_empty(it: DictIter) -> bool {
+    it.total == 0u32
+}
+
+/// Advance the iterator and yield the next pre-validated `(key, value)` byte slice pair.
+@inline(always)
+pub fn DictIter.next(mut it: DictIter) -> Option<DictEntryView> from { it } {
+    if it.remaining == 0u32 || it.pos >= it.end {
+        return .None
+    }
+    let klen: u64 = std.bytes.load_u32_le(it.buf, it.pos).to_u64()
+    let k_start: u64 = it.pos + 4u64
+    let k_end: u64 = k_start + klen
+    let vlen: u64 = std.bytes.load_u32_le(it.buf, k_end).to_u64()
+    let v_start: u64 = k_end + 4u64
+    let v_end: u64 = v_start + vlen
+    it.pos = v_end
+    it.remaining -= 1u32
+    .Some(DictEntryView {
+        key: it.buf[k_start..k_end],
+        value: it.buf[v_start..v_end],
+    })
+}
+
+/// Zero-allocation linear lookup for `key` in `it` (does not mutate caller's iterator copy).
+pub fn DictIter.find(it: DictIter, key: [u8]) -> Option<[u8]> from { it } {
+    let pos: u64 = it.pos
+    let rem: u32 = it.remaining
+    while rem > 0u32 && pos < it.end {
+        let klen: u64 = std.bytes.load_u32_le(it.buf, pos).to_u64()
+        let k_start: u64 = pos + 4u64
+        let k_end: u64 = k_start + klen
+        let vlen: u64 = std.bytes.load_u32_le(it.buf, k_end).to_u64()
+        let v_start: u64 = k_end + 4u64
+        let v_end: u64 = v_start + vlen
+        if slice_eq(it.buf[k_start..k_end], key) {
+            return .Some(it.buf[v_start..v_end])
+        }
+        pos = v_end
+        rem -= 1u32
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Voxel Iterator (`VoxelIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator and random-access view over a `XYZI` voxel payload.
+@derive(Copy)
+pub struct VoxelIter {
+    priv buf: [u8]
+    priv count: u32
+    priv index: u32
+}
+
+/// Total number of voxels in this `XYZI` chunk.
+@inline(always)
+pub fn VoxelIter.len(it: VoxelIter) -> u32 {
+    it.count
+}
+
+/// Number of unconsumed voxels remaining.
+@inline(always)
+pub fn VoxelIter.remaining(it: VoxelIter) -> u32 {
+    it.count - it.index
+}
+
+/// True if this `XYZI` chunk contains zero voxels.
+@inline(always)
+pub fn VoxelIter.is_empty(it: VoxelIter) -> bool {
+    it.count == 0u32
+}
+
+/// O(1) random access to voxel at `idx` (`0 <= idx < count`).
+@inline(always)
+pub fn VoxelIter.get(it: VoxelIter, idx: u32) -> Option<Voxel> {
+    if idx >= it.count {
+        return .None
+    }
+    let off: u64 = idx.to_u64() * 4u64
+    .Some(Voxel.from_wire(
+        it.buf[off],
+        it.buf[off + 1u64],
+        it.buf[off + 2u64],
+        it.buf[off + 3u64],
+    ))
+}
+
+/// Advance the iterator and yield the next `Voxel`.
+@inline(always)
+pub fn VoxelIter.next(mut it: VoxelIter) -> Option<Voxel> {
+    if it.index >= it.count {
+        return .None
+    }
+    let off: u64 = it.index.to_u64() * 4u64
+    it.index += 1u32
+    .Some(Voxel.from_wire(
+        it.buf[off],
+        it.buf[off + 1u64],
+        it.buf[off + 2u64],
+        it.buf[off + 3u64],
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Chunk Views (`MaterialView`, `TransformNodeView`, etc.)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a MagicaVoxel v200 `MATL` material chunk.
+@derive(Copy)
+pub struct MaterialView {
+    pub id: u32
+    pub properties: DictIter
+}
+
+@inline(always)
+pub fn MaterialView.material_type_bytes(m: MaterialView) -> Option<[u8]> from { m } {
+    m.properties.find("_type")
+}
+
+@inline(always)
+priv fn material_view_f32(m: MaterialView, key: [u8]) -> Option<f32> {
+    let .Some(v) = m.properties.find(key) else { return .None }
+    parse_f32_ascii(v)
+}
+
+pub fn MaterialView.weight(m: MaterialView) -> Option<f32> { material_view_f32(m, "_weight") }
+pub fn MaterialView.metalness(m: MaterialView) -> Option<f32> { material_view_f32(m, "_metal") }
+pub fn MaterialView.roughness(m: MaterialView) -> Option<f32> { material_view_f32(m, "_rough") }
+pub fn MaterialView.specular(m: MaterialView) -> Option<f32> { material_view_f32(m, "_sp") }
+pub fn MaterialView.spec(m: MaterialView) -> Option<f32> { material_view_f32(m, "_spec") }
+pub fn MaterialView.refractive_index(m: MaterialView) -> Option<f32> { material_view_f32(m, "_ior") }
+pub fn MaterialView.ri(m: MaterialView) -> Option<f32> { material_view_f32(m, "_ri") }
+pub fn MaterialView.emission(m: MaterialView) -> Option<f32> { material_view_f32(m, "_emit") }
+pub fn MaterialView.low_dynamic_range_scale(m: MaterialView) -> Option<f32> { material_view_f32(m, "_ldr") }
+pub fn MaterialView.attenuation(m: MaterialView) -> Option<f32> { material_view_f32(m, "_att") }
+pub fn MaterialView.radiant_flux(m: MaterialView) -> Option<f32> { material_view_f32(m, "_flux") }
+pub fn MaterialView.plastic(m: MaterialView) -> Option<f32> { material_view_f32(m, "_plastic") }
+pub fn MaterialView.phase(m: MaterialView) -> Option<f32> { material_view_f32(m, "_g") }
+pub fn MaterialView.opacity(m: MaterialView) -> Option<f32> { material_view_f32(m, "_alpha") }
+pub fn MaterialView.transparency(m: MaterialView) -> Option<f32> { material_view_f32(m, "_trans") }
+pub fn MaterialView.density(m: MaterialView) -> Option<f32> { material_view_f32(m, "_d") }
+pub fn MaterialView.media(m: MaterialView) -> Option<f32> { material_view_f32(m, "_media") }
+
+@inline(always)
+pub fn MaterialView.media_type_bytes(m: MaterialView) -> Option<[u8]> from { m } {
+    m.properties.find("_media_type")
+}
+
+/// Zero-allocation view of one keyframe inside an `nTRN` transform node.
+@derive(Copy)
+pub struct FrameView {
+    pub attributes: DictIter
+}
+
+/// Parse the frame's `_t` translation vector `"x y z"`.
+pub fn FrameView.position(f: FrameView) -> Option<Position> {
+    let .Some(v) = f.attributes.find("_t") else { return .None }
+    let .Some((x, y, z)) = parse_i32_triple_ascii(v) else { return .None }
+    .Some(Position { x, y, z })
+}
+
+/// Parse the frame's `_r` signed permutation matrix rotation byte.
+pub fn FrameView.orientation(f: FrameView) -> Option<Rotation> {
+    let .Some(v) = f.attributes.find("_r") else { return .None }
+    let .Some(b) = parse_u8_ascii(v) else { return .None }
+    let r: Rotation = Rotation.from_byte(b) catch {
+        VoxError.InvalidRotation { .. }
+        | VoxError.Truncated { .. }
+        | VoxError.IntegerOverflow
+        | VoxError.InvalidMagic { .. }
+        | VoxError.InvalidMainChunk { .. }
+        | VoxError.ChunkOutOfBounds { .. }
+        | VoxError.InvalidChunkLength { .. }
+        | VoxError.InvalidVoxelCount { .. }
+        | VoxError.InvalidDictCount { .. }
+        | VoxError.InvalidStringLength { .. }
+        | VoxError.InvalidUtf8 { .. }
+        | VoxError.InvalidMaterialType { .. }
+        | VoxError.InvalidMaterialBits { .. }
+        | VoxError.InvalidNodeCount { .. }
+        | VoxError.InvalidWriterInput => return .None,
+    }
+    .Some(r)
+}
+
+/// Parse the frame's `_f` keyframe index.
+pub fn FrameView.frame_index(f: FrameView) -> Option<u32> {
+    let .Some(v) = f.attributes.find("_f") else { return .None }
+    parse_u32_ascii(v)
+}
+
+/// Zero-allocation iterator over pre-validated `DICT` frames inside an `nTRN` chunk.
+@derive(Copy)
+pub struct FrameIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv total: u32
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn FrameIter.len(it: FrameIter) -> u32 {
+    it.total
+}
+
+@inline(always)
+pub fn FrameIter.remaining(it: FrameIter) -> u32 {
+    it.remaining
+}
+
+/// Advance and yield the next pre-validated `FrameView`.
+pub fn FrameIter.next(mut it: FrameIter) -> Option<FrameView> from { it } {
+    if it.remaining == 0u32 || it.pos >= it.end {
+        return .None
+    }
+    let count: u32 = std.bytes.load_u32_le(it.buf, it.pos)
+    let entries_start: u64 = it.pos + 4u64
+    let cur: u64 = entries_start
+    let i: u32 = 0u32
+    while i < count {
+        let klen: u64 = std.bytes.load_u32_le(it.buf, cur).to_u64()
+        cur = cur + 4u64 + klen
+        let vlen: u64 = std.bytes.load_u32_le(it.buf, cur).to_u64()
+        cur = cur + 4u64 + vlen
+        i += 1u32
+    }
+    it.pos = cur
+    it.remaining -= 1u32
+    .Some(FrameView {
+        attributes: DictIter {
+            buf: it.buf,
+            pos: entries_start,
+            end: cur,
+            total: count,
+            remaining: count,
+        },
+    })
+}
+
+/// Zero-allocation view of an `nTRN` (transform node) chunk (56 bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct TransformNodeView {
+    pub node_id: u32
+    pub child_id: u32
+    pub reserved_id: i32
+    pub layer_id: u32
+    pub num_frames: u32
+    priv attr_count: u32
+    priv attr_end: u64
+    priv frames_start: u64
+    priv frames_end: u64
+    priv buf: [u8]
+}
+
+/// Borrow the node's attribute `DICT` iterator.
+@inline(always)
+pub fn TransformNodeView.attributes(tv: TransformNodeView) -> DictIter from { tv } {
+    DictIter {
+        buf: tv.buf,
+        pos: 8u64,
+        end: tv.attr_end,
+        total: tv.attr_count,
+        remaining: tv.attr_count,
+    }
+}
+
+/// Borrow the node's keyframe `FrameIter`.
+@inline(always)
+pub fn TransformNodeView.frames(tv: TransformNodeView) -> FrameIter from { tv } {
+    FrameIter {
+        buf: tv.buf,
+        pos: tv.frames_start,
+        end: tv.frames_end,
+        total: tv.num_frames,
+        remaining: tv.num_frames,
+    }
+}
+
+/// Zero-allocation iterator over `u32` child node IDs in an `nGRP` chunk.
+@derive(Copy)
+pub struct ChildIdIter {
+    priv buf: [u8]
+    priv count: u32
+    priv index: u32
+}
+
+@inline(always)
+pub fn ChildIdIter.len(it: ChildIdIter) -> u32 {
+    it.count
+}
+
+@inline(always)
+pub fn ChildIdIter.remaining(it: ChildIdIter) -> u32 {
+    it.count - it.index
+}
+
+@inline(always)
+pub fn ChildIdIter.next(mut it: ChildIdIter) -> Option<u32> {
+    if it.index >= it.count {
+        return .None
+    }
+    let id: u32 = std.bytes.load_u32_le(it.buf, it.index.to_u64() * 4u64)
+    it.index += 1u32
+    .Some(id)
+}
+
+/// Zero-allocation view of an `nGRP` (group node) chunk (40 bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct GroupNodeView {
+    pub node_id: u32
+    pub num_children: u32
+    priv attr_count: u32
+    priv attr_end: u64
+    priv buf: [u8]
+}
+
+/// Borrow the group node's attribute `DICT` iterator.
+@inline(always)
+pub fn GroupNodeView.attributes(gv: GroupNodeView) -> DictIter from { gv } {
+    DictIter {
+        buf: gv.buf,
+        pos: 8u64,
+        end: gv.attr_end,
+        total: gv.attr_count,
+        remaining: gv.attr_count,
+    }
+}
+
+/// Borrow the group node's child ID iterator.
+@inline(always)
+pub fn GroupNodeView.children(gv: GroupNodeView) -> ChildIdIter from { gv } {
+    let list_start: u64 = gv.attr_end + 4u64
+    let list_end: u64 = list_start + gv.num_children.to_u64() * 4u64
+    ChildIdIter {
+        buf: gv.buf[list_start..list_end],
+        count: gv.num_children,
+        index: 0u32,
+    }
+}
+
+/// Zero-allocation view of one `(model_id, attributes)` reference in an `nSHP` chunk.
+@derive(Copy)
+pub struct ShapeModelView {
+    pub model_id: u32
+    pub attributes: DictIter
+}
+
+/// Parse the `_f` keyframe index on a `ShapeModelView`.
+pub fn ShapeModelView.frame_index(sm: ShapeModelView) -> Option<u32> {
+    let .Some(v) = sm.attributes.find("_f") else { return .None }
+    parse_u32_ascii(v)
+}
+
+/// Zero-allocation iterator over pre-validated model references inside an `nSHP` chunk.
+@derive(Copy)
+pub struct ShapeModelIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv total: u32
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn ShapeModelIter.len(it: ShapeModelIter) -> u32 {
+    it.total
+}
+
+@inline(always)
+pub fn ShapeModelIter.remaining(it: ShapeModelIter) -> u32 {
+    it.remaining
+}
+
+/// Advance and yield the next pre-validated `ShapeModelView`.
+pub fn ShapeModelIter.next(mut it: ShapeModelIter) -> Option<ShapeModelView> from { it } {
+    if it.remaining == 0u32 || it.pos >= it.end {
+        return .None
+    }
+    let model_id: u32 = std.bytes.load_u32_le(it.buf, it.pos)
+    let count: u32 = std.bytes.load_u32_le(it.buf, it.pos + 4u64)
+    let entries_start: u64 = it.pos + 8u64
+    let cur: u64 = entries_start
+    let i: u32 = 0u32
+    while i < count {
+        let klen: u64 = std.bytes.load_u32_le(it.buf, cur).to_u64()
+        cur = cur + 4u64 + klen
+        let vlen: u64 = std.bytes.load_u32_le(it.buf, cur).to_u64()
+        cur = cur + 4u64 + vlen
+        i += 1u32
+    }
+    it.pos = cur
+    it.remaining -= 1u32
+    .Some(ShapeModelView {
+        model_id,
+        attributes: DictIter {
+            buf: it.buf,
+            pos: entries_start,
+            end: cur,
+            total: count,
+            remaining: count,
+        },
+    })
+}
+
+/// Zero-allocation view of an `nSHP` (shape node) chunk (48 bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct ShapeNodeView {
+    pub node_id: u32
+    pub num_models: u32
+    priv attr_count: u32
+    priv attr_end: u64
+    priv models_end: u64
+    priv buf: [u8]
+}
+
+/// Borrow the shape node's attribute `DICT` iterator.
+@inline(always)
+pub fn ShapeNodeView.attributes(sv: ShapeNodeView) -> DictIter from { sv } {
+    DictIter {
+        buf: sv.buf,
+        pos: 8u64,
+        end: sv.attr_end,
+        total: sv.attr_count,
+        remaining: sv.attr_count,
+    }
+}
+
+/// Borrow the shape node's model reference iterator.
+@inline(always)
+pub fn ShapeNodeView.models(sv: ShapeNodeView) -> ShapeModelIter from { sv } {
+    ShapeModelIter {
+        buf: sv.buf,
+        pos: sv.attr_end + 4u64,
+        end: sv.models_end,
+        total: sv.num_models,
+        remaining: sv.num_models,
+    }
+}
+
+/// Zero-allocation view of a `LAYR` (layer) chunk.
+@derive(Copy)
+pub struct LayerView {
+    pub id: u32
+    pub attributes: DictIter
+    pub reserved_id: i32
+}
+
+/// Borrow the layer's `_name` UTF-8 bytes if present.
+@inline(always)
+pub fn LayerView.name_bytes(lv: LayerView) -> Option<[u8]> from { lv } {
+    lv.attributes.find("_name")
+}
+
+/// True if the layer has `_hidden == "1"`.
+@inline(always)
+pub fn LayerView.is_hidden(lv: LayerView) -> bool {
+    let .Some(v) = lv.attributes.find("_hidden") else { return false }
+    slice_eq(v, "1")
+}
+
+/// Parse the layer's `_color` attribute (`"r g b"` -> `Color { r, g, b, a: 0 }`).
+pub fn LayerView.color(lv: LayerView) -> Option<Color> {
+    let .Some(v) = lv.attributes.find("_color") else { return .None }
+    let .Some((r, g, b)) = parse_u8_triple_ascii(v) else { return .None }
+    .Some(Color { r, g, b, a: 0u8 })
+}
+
+/// Zero-allocation view of an `rOBJ` (render object) chunk.
+@derive(Copy)
+pub struct RenderObjectView {
+    pub attributes: DictIter
+}
+
+@inline(always)
+pub fn RenderObjectView.object_type_bytes(ro: RenderObjectView) -> Option<[u8]> from { ro } {
+    ro.attributes.find("_type")
+}
+
+/// Zero-allocation view of an `rCAM` (render camera) chunk.
+@derive(Copy)
+pub struct CameraView {
+    pub id: i32
+    pub attributes: DictIter
+}
+
+@inline(always)
+pub fn CameraView.mode_bytes(cam: CameraView) -> Option<[u8]> from { cam } {
+    cam.attributes.find("_mode")
+}
+
+pub fn CameraView.fov(cam: CameraView) -> Option<f32> {
+    let .Some(v) = cam.attributes.find("_fov") else { return .None }
+    parse_f32_ascii(v)
+}
+
+pub fn CameraView.radius(cam: CameraView) -> Option<f32> {
+    let .Some(v) = cam.attributes.find("_radius") else { return .None }
+    parse_f32_ascii(v)
+}
+
+/// Zero-allocation iterator over pre-validated UTF-8 color name strings in a `NOTE` chunk.
+@derive(Copy)
+pub struct NoteIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+    priv total: u32
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn NoteIter.len(it: NoteIter) -> u32 {
+    it.total
+}
+
+@inline(always)
+pub fn NoteIter.remaining(it: NoteIter) -> u32 {
+    it.remaining
+}
+
+/// Advance and yield the next color note UTF-8 byte slice.
+@inline(always)
+pub fn NoteIter.next(mut it: NoteIter) -> Option<[u8]> from { it } {
+    if it.remaining == 0u32 || it.pos >= it.end {
+        return .None
+    }
+    let slen: u64 = std.bytes.load_u32_le(it.buf, it.pos).to_u64()
+    let s_start: u64 = it.pos + 4u64
+    let s_end: u64 = s_start + slen
+    it.pos = s_end
+    it.remaining -= 1u32
+    .Some(it.buf[s_start..s_end])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc RIFF Chunk Tree (`VoxChunkHeader`, `VoxChunkView`, `VoxChunkIter`)
+// ---------------------------------------------------------------------------
+
+/// 12-byte RIFF-like MagicaVoxel chunk header.
+@derive(Copy, Eq, Show)
+pub struct VoxChunkHeader {
+    pub id: [u8; 4]
+    pub kind: ChunkKind
+    pub content_size: u32
+    pub children_size: u32
+}
+
+/// Zero-copy view of one MagicaVoxel chunk with its content and children byte slices.
+@derive(Copy)
+pub struct VoxChunkView {
+    pub header: VoxChunkHeader
+    pub content: [u8]
+    pub children: [u8]
+}
+
+/// Zero-allocation iterator over a contiguous sequence of sibling MagicaVoxel chunks.
+@derive(Copy)
+pub struct VoxChunkIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Construct a `VoxChunkIter` over raw chunk bytes.
+@inline(always)
+pub fn VoxChunkIter.new(buf: [u8]) -> VoxChunkIter from { buf } {
+    VoxChunkIter { buf, pos: 0u64, end: buf.len() }
+}
+
+/// Remaining unread bytes in this chunk sequence.
+@inline(always)
+pub fn VoxChunkIter.remaining_bytes(it: VoxChunkIter) -> u64 {
+    it.end - it.pos
+}
+
+/// True if no more bytes remain in this chunk sequence.
+@inline(always)
+pub fn VoxChunkIter.is_empty(it: VoxChunkIter) -> bool {
+    it.pos >= it.end
+}
+
+/// Advance the iterator and yield the next bounds-checked `VoxChunkView`.
+pub fn VoxChunkIter.next(mut it: VoxChunkIter) -> Option<VoxChunkView> from { it } fails { VoxError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    let rem: u64 = it.end - it.pos
+    if rem < VOX_CHUNK_HEADER_LEN {
+        fail .Truncated { needed: VOX_CHUNK_HEADER_LEN, available: rem }
+    }
+    let start: u64 = it.pos
+    let id: [u8; 4] = load_id4(it.buf, start)
+    let content_size: u32 = std.bytes.load_u32_le(it.buf, start + 4u64)
+    let children_size: u32 = std.bytes.load_u32_le(it.buf, start + 8u64)
+    let content_start: u64 = start + VOX_CHUNK_HEADER_LEN
+    let payload_total: u64 = checked_add_u64(content_size.to_u64(), children_size.to_u64())?
+    if payload_total > it.end - content_start {
+        fail .ChunkOutOfBounds {
+            id,
+            offset: start,
+            content_size,
+            children_size,
+            limit: it.end,
+        }
+    }
+    let children_start: u64 = content_start + content_size.to_u64()
+    let chunk_end: u64 = children_start + children_size.to_u64()
+    it.pos = chunk_end
+    .Some(VoxChunkView {
+        header: VoxChunkHeader {
+            id,
+            kind: ChunkKind.from_id(id),
+            content_size,
+            children_size,
+        },
+        content: it.buf[content_start..children_start],
+        children: it.buf[children_start..chunk_end],
+    })
+}
+
+/// Iterate over direct child chunks of `c`.
+@inline(always)
+pub fn VoxChunkView.children_iter(c: VoxChunkView) -> VoxChunkIter from { c } {
+    VoxChunkIter.new(c.children)
+}
+
+/// Parse a `PACK` chunk (`num_models: u32`).
+pub fn VoxChunkView.as_pack(c: VoxChunkView) -> u32 fails { VoxError } {
+    if c.content.len() != 4u64 {
+        fail .InvalidChunkLength { id: CHUNK_PACK, expected: 4u64, actual: c.content.len() }
+    }
+    std.bytes.load_u32_le(c.content, 0u64)
+}
+
+/// Parse a `SIZE` chunk (`x, y, z: u32`).
+pub fn VoxChunkView.as_size(c: VoxChunkView) -> Size fails { VoxError } {
+    if c.content.len() < 12u64 {
+        fail .InvalidChunkLength { id: CHUNK_SIZE, expected: 12u64, actual: c.content.len() }
+    }
+    Size {
+        x: std.bytes.load_u32_le(c.content, 0u64),
+        y: std.bytes.load_u32_le(c.content, 4u64),
+        z: std.bytes.load_u32_le(c.content, 8u64),
+    }
+}
+
+/// Parse an `XYZI` chunk into a zero-copy `VoxelIter`.
+pub fn VoxChunkView.as_voxels(c: VoxChunkView) -> VoxelIter from { c } fails { VoxError } {
+    if c.content.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: c.content.len() }
+    }
+    let count: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let rem: u64 = c.content.len() - 4u64
+    if count.to_u64() > rem / 4u64 {
+        fail .InvalidVoxelCount { declared: count, remaining: rem }
+    }
+    let data_end: u64 = 4u64 + count.to_u64() * 4u64
+    VoxelIter {
+        buf: c.content[4u64..data_end],
+        count,
+        index: 0u32,
+    }
+}
+
+/// Parse an `RGBA` chunk into a zero-copy `PaletteView`.
+pub fn VoxChunkView.as_palette(c: VoxChunkView) -> PaletteView from { c } fails { VoxError } {
+    PaletteView.from_rgba_chunk(c.content)?
+}
+
+/// Parse an `IMAP` chunk into a zero-copy `IndexMapView`.
+pub fn VoxChunkView.as_index_map(c: VoxChunkView) -> IndexMapView from { c } fails { VoxError } {
+    IndexMapView.from_imap_chunk(c.content)?
+}
+
+/// Parse a legacy v150 `MATT` chunk.
+pub fn VoxChunkView.as_legacy_material(c: VoxChunkView) -> LegacyMaterial fails { VoxError } {
+    if c.content.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: c.content.len() }
+    }
+    let id: i32 = load_i32_le(c.content, 0u64)
+    let mat_type: MattType = MattType.from_raw(load_i32_le(c.content, 4u64))?
+    let weight: f32 = load_f32_le(c.content, 8u64)
+    let bits: u32 = std.bytes.load_u32_le(c.content, 12u64)
+    let needed_floats: u32 = popcount_u32_low7(bits)
+    let rem: u64 = c.content.len() - 16u64
+    if needed_floats.to_u64() * 4u64 > rem {
+        fail .InvalidMaterialBits { bits, needed_floats, remaining: rem }
+    }
+    let vals: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let off: u64 = 16u64
+    let bit: u32 = 0u32
+    while bit < 7u32 {
+        if (bits & (1u32 << bit)) != 0u32 {
+            vals[bit.to_u64()] = load_f32_le(c.content, off)
+            off += 4u64
+        }
+        bit += 1u32
+    }
+    let _ = off
+    LegacyMaterial {
+        id,
+        material_type: mat_type,
+        weight,
+        property_bits: bits,
+        prop_values: vals,
+    }
+}
+
+/// Parse a MagicaVoxel v200 `MATL` chunk into a zero-copy `MaterialView`.
+pub fn VoxChunkView.as_material(c: VoxChunkView) -> MaterialView from { c } fails { VoxError } {
+    if c.content.len() < 8u64 {
+        fail .Truncated { needed: 8u64, available: c.content.len() }
+    }
+    let id: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let parsed: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    MaterialView { id, properties: parsed.dict }
+}
+
+/// Parse an `nTRN` transform node chunk into a zero-copy `TransformNodeView`.
+pub fn VoxChunkView.as_transform_node(c: VoxChunkView) -> TransformNodeView from { c } fails { VoxError } {
+    let n: u64 = c.content.len()
+    if n < 24u64 {
+        fail .Truncated { needed: 24u64, available: n }
+    }
+    let node_id: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let attr: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    let pos: u64 = attr.end_pos
+    if n - pos < 16u64 {
+        fail .Truncated { needed: 16u64, available: n - pos }
+    }
+    let child_id: u32 = std.bytes.load_u32_le(c.content, pos)
+    let reserved_id: i32 = load_i32_le(c.content, pos + 4u64)
+    let layer_id: u32 = std.bytes.load_u32_le(c.content, pos + 8u64)
+    let num_frames: u32 = std.bytes.load_u32_le(c.content, pos + 12u64)
+    let frames_start: u64 = pos + 16u64
+    let rem: u64 = n - frames_start
+    if num_frames.to_u64() > rem / 4u64 {
+        fail .InvalidNodeCount { declared: num_frames, remaining: rem }
+    }
+    let cur: u64 = frames_start
+    let fi: u32 = 0u32
+    while fi < num_frames {
+        let fd: ParsedDict = DictIter.parse_at(c.content, cur)?
+        cur = fd.end_pos
+        fi += 1u32
+    }
+    TransformNodeView {
+        node_id,
+        child_id,
+        reserved_id,
+        layer_id,
+        num_frames,
+        attr_count: attr.dict.len(),
+        attr_end: attr.end_pos,
+        frames_start,
+        frames_end: cur,
+        buf: c.content,
+    }
+}
+
+/// Parse an `nGRP` group node chunk into a zero-copy `GroupNodeView`.
+pub fn VoxChunkView.as_group_node(c: VoxChunkView) -> GroupNodeView from { c } fails { VoxError } {
+    let n: u64 = c.content.len()
+    if n < 12u64 {
+        fail .Truncated { needed: 12u64, available: n }
+    }
+    let node_id: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let attr: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    let pos: u64 = attr.end_pos
+    if n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: n - pos }
+    }
+    let num_children: u32 = std.bytes.load_u32_le(c.content, pos)
+    let list_start: u64 = pos + 4u64
+    let rem: u64 = n - list_start
+    if num_children.to_u64() > rem / 4u64 {
+        fail .InvalidNodeCount { declared: num_children, remaining: rem }
+    }
+    let _ = list_start + num_children.to_u64() * 4u64
+    GroupNodeView {
+        node_id,
+        num_children,
+        attr_count: attr.dict.len(),
+        attr_end: attr.end_pos,
+        buf: c.content,
+    }
+}
+
+/// Parse an `nSHP` shape node chunk into a zero-copy `ShapeNodeView`.
+pub fn VoxChunkView.as_shape_node(c: VoxChunkView) -> ShapeNodeView from { c } fails { VoxError } {
+    let n: u64 = c.content.len()
+    if n < 12u64 {
+        fail .Truncated { needed: 12u64, available: n }
+    }
+    let node_id: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let attr: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    let pos: u64 = attr.end_pos
+    if n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: n - pos }
+    }
+    let num_models: u32 = std.bytes.load_u32_le(c.content, pos)
+    let models_start: u64 = pos + 4u64
+    let rem: u64 = n - models_start
+    if num_models.to_u64() > rem / 8u64 {
+        fail .InvalidNodeCount { declared: num_models, remaining: rem }
+    }
+    let cur: u64 = models_start
+    let mi: u32 = 0u32
+    while mi < num_models {
+        if n - cur < 4u64 {
+            fail .Truncated { needed: 4u64, available: n - cur }
+        }
+        let md: ParsedDict = DictIter.parse_at(c.content, cur + 4u64)?
+        cur = md.end_pos
+        mi += 1u32
+    }
+    ShapeNodeView {
+        node_id,
+        num_models,
+        attr_count: attr.dict.len(),
+        attr_end: attr.end_pos,
+        models_end: cur,
+        buf: c.content,
+    }
+}
+
+/// Parse a `LAYR` layer chunk into a zero-copy `LayerView`.
+pub fn VoxChunkView.as_layer(c: VoxChunkView) -> LayerView from { c } fails { VoxError } {
+    let n: u64 = c.content.len()
+    if n < 12u64 {
+        fail .Truncated { needed: 12u64, available: n }
+    }
+    let id: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let attr: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    let pos: u64 = attr.end_pos
+    if n - pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: n - pos }
+    }
+    let reserved_id: i32 = load_i32_le(c.content, pos)
+    LayerView { id, attributes: attr.dict, reserved_id }
+}
+
+/// Parse an `rOBJ` render object chunk into a zero-copy `RenderObjectView`.
+pub fn VoxChunkView.as_render_object(c: VoxChunkView) -> RenderObjectView from { c } fails { VoxError } {
+    let attr: ParsedDict = DictIter.parse_at(c.content, 0u64)?
+    RenderObjectView { attributes: attr.dict }
+}
+
+/// Parse an `rCAM` render camera chunk into a zero-copy `CameraView`.
+pub fn VoxChunkView.as_camera(c: VoxChunkView) -> CameraView from { c } fails { VoxError } {
+    if c.content.len() < 8u64 {
+        fail .Truncated { needed: 8u64, available: c.content.len() }
+    }
+    let id: i32 = load_i32_le(c.content, 0u64)
+    let attr: ParsedDict = DictIter.parse_at(c.content, 4u64)?
+    CameraView { id, attributes: attr.dict }
+}
+
+/// Parse a `NOTE` palette color notes chunk into a zero-copy `NoteIter`.
+pub fn VoxChunkView.as_note(c: VoxChunkView) -> NoteIter from { c } fails { VoxError } {
+    let n: u64 = c.content.len()
+    if n < 4u64 {
+        fail .Truncated { needed: 4u64, available: n }
+    }
+    let count: u32 = std.bytes.load_u32_le(c.content, 0u64)
+    let start: u64 = 4u64
+    let rem: u64 = n - start
+    if count.to_u64() > rem / 4u64 {
+        fail .InvalidNodeCount { declared: count, remaining: rem }
+    }
+    let cur: u64 = start
+    let i: u32 = 0u32
+    while i < count {
+        cur = scan_vox_string(c.content, cur)?
+        i += 1u32
+    }
+    NoteIter {
+        buf: c.content,
+        pos: start,
+        end: cur,
+        total: count,
+        remaining: count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Top-Level Streaming View (`VoxView`, `ModelView`, `ModelViewIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of one `SIZE` + `XYZI` voxel model pair.
+@derive(Copy)
+pub struct ModelView {
+    pub size: Size
+    pub voxels: VoxelIter
+}
+
+/// Zero-allocation iterator pairing `SIZE` and `XYZI` chunks inside `MAIN`.
+@derive(Copy)
+pub struct ModelViewIter {
+    priv chunks: VoxChunkIter
+    priv pending_size: Option<Size>
+}
+
+/// Advance to the next `SIZE` + `XYZI` model pair in the `.vox` stream.
+pub fn ModelViewIter.next(mut it: ModelViewIter) -> Option<ModelView> from { it } fails { VoxError } {
+    while it.chunks.pos < it.chunks.end {
+        let rem: u64 = it.chunks.end - it.chunks.pos
+        if rem < VOX_CHUNK_HEADER_LEN {
+            fail .Truncated { needed: VOX_CHUNK_HEADER_LEN, available: rem }
+        }
+        let start: u64 = it.chunks.pos
+        let id: [u8; 4] = load_id4(it.chunks.buf, start)
+        let content_size: u32 = std.bytes.load_u32_le(it.chunks.buf, start + 4u64)
+        let children_size: u32 = std.bytes.load_u32_le(it.chunks.buf, start + 8u64)
+        let content_start: u64 = start + VOX_CHUNK_HEADER_LEN
+        let payload_total: u64 = checked_add_u64(content_size.to_u64(), children_size.to_u64())?
+        if payload_total > it.chunks.end - content_start {
+            fail .ChunkOutOfBounds {
+                id,
+                offset: start,
+                content_size,
+                children_size,
+                limit: it.chunks.end,
+            }
+        }
+        let children_start: u64 = content_start + content_size.to_u64()
+        let chunk_end: u64 = children_start + children_size.to_u64()
+        it.chunks.pos = chunk_end
+
+        if children_size == 0u32 {
+            let kind: ChunkKind = ChunkKind.from_id(id)
+            if kind == .Size {
+                let clen: u64 = content_size.to_u64()
+                if clen < 12u64 {
+                    fail .InvalidChunkLength { id: CHUNK_SIZE, expected: 12u64, actual: clen }
+                }
+                it.pending_size = .Some(Size {
+                    x: std.bytes.load_u32_le(it.chunks.buf, content_start),
+                    y: std.bytes.load_u32_le(it.chunks.buf, content_start + 4u64),
+                    z: std.bytes.load_u32_le(it.chunks.buf, content_start + 8u64),
+                })
+            } else if kind == .Xyzi {
+                if it.pending_size is .Some(sz) {
+                    let clen: u64 = content_size.to_u64()
+                    if clen < 4u64 {
+                        fail .Truncated { needed: 4u64, available: clen }
+                    }
+                    let count: u32 = std.bytes.load_u32_le(it.chunks.buf, content_start)
+                    let vrem: u64 = clen - 4u64
+                    if count.to_u64() > vrem / 4u64 {
+                        fail .InvalidVoxelCount { declared: count, remaining: vrem }
+                    }
+                    let data_start: u64 = content_start + 4u64
+                    let data_end: u64 = data_start + count.to_u64() * 4u64
+                    return .Some(ModelView {
+                        size: sz,
+                        voxels: VoxelIter {
+                            buf: it.chunks.buf[data_start..data_end],
+                            count,
+                            index: 0u32,
+                        },
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Zero-allocation streaming view over an entire MagicaVoxel `.vox` binary file.
+@derive(Copy)
+pub struct VoxView {
+    pub version: u32
+    priv main_content: [u8]
+    priv main_children: [u8]
+}
+
+/// Parse the `.vox` file header (`"VOX "` + `version`) and top-level `MAIN` chunk header
+/// without allocating heap memory.
+pub fn VoxView.parse(data: [u8]) -> VoxView from { data } fails { VoxError } {
+    let n: u64 = data.len()
+    if n < VOX_FILE_HEADER_LEN {
+        fail .Truncated { needed: VOX_FILE_HEADER_LEN, available: n }
+    }
+    let magic: u32 = std.bytes.load_u32_le(data, 0u64)
+    if magic != VOX_MAGIC_LE {
+        fail .InvalidMagic { found: magic }
+    }
+    let version: u32 = std.bytes.load_u32_le(data, 4u64)
+    let rem: u64 = n - VOX_FILE_HEADER_LEN
+    if rem < VOX_CHUNK_HEADER_LEN {
+        fail .Truncated { needed: VOX_FILE_HEADER_LEN + VOX_CHUNK_HEADER_LEN, available: n }
+    }
+    let main_id: [u8; 4] = load_id4(data, 8u64)
+    if !id4_eq(main_id, CHUNK_MAIN) {
+        fail .InvalidMainChunk { id: main_id }
+    }
+    let content_size: u32 = std.bytes.load_u32_le(data, 12u64)
+    let children_size: u32 = std.bytes.load_u32_le(data, 16u64)
+    let payload_total: u64 = checked_add_u64(content_size.to_u64(), children_size.to_u64())?
+    let payload_start: u64 = VOX_FILE_HEADER_LEN + VOX_CHUNK_HEADER_LEN
+    if payload_total > n - payload_start {
+        fail .ChunkOutOfBounds {
+            id: main_id,
+            offset: 8u64,
+            content_size,
+            children_size,
+            limit: n,
+        }
+    }
+    let children_start: u64 = payload_start + content_size.to_u64()
+    let children_end: u64 = children_start + children_size.to_u64()
+    VoxView {
+        version,
+        main_content: data[payload_start..children_start],
+        main_children: data[children_start..children_end],
+    }
+}
+
+/// Raw `MAIN` chunk content slice (usually empty per MagicaVoxel spec).
+@inline(always)
+pub fn VoxView.main_content_bytes(v: VoxView) -> [u8] from { v } {
+    v.main_content
+}
+
+/// Raw `MAIN` chunk children slice.
+@inline(always)
+pub fn VoxView.main_children_bytes(v: VoxView) -> [u8] from { v } {
+    v.main_children
+}
+
+/// Iterate all direct child chunks of `MAIN` with zero heap allocations.
+@inline(always)
+pub fn VoxView.chunks(v: VoxView) -> VoxChunkIter from { v } {
+    VoxChunkIter.new(v.main_children)
+}
+
+/// Iterate all `SIZE` + `XYZI` voxel model pairs with zero heap allocations.
+@inline(always)
+pub fn VoxView.models(v: VoxView) -> ModelViewIter from { v } {
+    ModelViewIter { chunks: v.chunks(), pending_size: .None }
+}
+
+/// Find the effective `PaletteView` (last `RGBA` chunk in `MAIN`, or the official default palette).
+pub fn VoxView.palette(v: VoxView) -> PaletteView from { v } fails { VoxError } {
+    let pos: u64 = 0u64
+    let end: u64 = v.main_children.len()
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    let has_found: bool = false
+    while pos < end {
+        let rem: u64 = end - pos
+        if rem < VOX_CHUNK_HEADER_LEN {
+            fail .Truncated { needed: VOX_CHUNK_HEADER_LEN, available: rem }
+        }
+        let id: [u8; 4] = load_id4(v.main_children, pos)
+        let content_size: u32 = std.bytes.load_u32_le(v.main_children, pos + 4u64)
+        let children_size: u32 = std.bytes.load_u32_le(v.main_children, pos + 8u64)
+        let content_start: u64 = pos + VOX_CHUNK_HEADER_LEN
+        let payload_total: u64 = checked_add_u64(content_size.to_u64(), children_size.to_u64())?
+        if payload_total > end - content_start {
+            fail .ChunkOutOfBounds {
+                id,
+                offset: pos,
+                content_size,
+                children_size,
+                limit: end,
+            }
+        }
+        let children_start: u64 = content_start + content_size.to_u64()
+        let chunk_end: u64 = children_start + children_size.to_u64()
+        if children_size == 0u32 && id4_eq(id, CHUNK_RGBA) {
+            if content_size.to_u64() != RGBA_CHUNK_LEN {
+                fail .InvalidChunkLength {
+                    id: CHUNK_RGBA,
+                    expected: RGBA_CHUNK_LEN,
+                    actual: content_size.to_u64(),
+                }
+            }
+            found_start = content_start
+            found_end = children_start
+            has_found = true
+        }
+        pos = chunk_end
+    }
+    if has_found {
+        PaletteView.from_rgba_chunk(v.main_children[found_start..found_end])?
+    } else {
+        PaletteView.default_palette()
+    }
+}
+
+/// Find the effective `IndexMapView` (last `IMAP` chunk in `MAIN`, or the default identity map).
+pub fn VoxView.index_map(v: VoxView) -> IndexMapView from { v } fails { VoxError } {
+    let pos: u64 = 0u64
+    let end: u64 = v.main_children.len()
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    let has_found: bool = false
+    while pos < end {
+        let rem: u64 = end - pos
+        if rem < VOX_CHUNK_HEADER_LEN {
+            fail .Truncated { needed: VOX_CHUNK_HEADER_LEN, available: rem }
+        }
+        let id: [u8; 4] = load_id4(v.main_children, pos)
+        let content_size: u32 = std.bytes.load_u32_le(v.main_children, pos + 4u64)
+        let children_size: u32 = std.bytes.load_u32_le(v.main_children, pos + 8u64)
+        let content_start: u64 = pos + VOX_CHUNK_HEADER_LEN
+        let payload_total: u64 = checked_add_u64(content_size.to_u64(), children_size.to_u64())?
+        if payload_total > end - content_start {
+            fail .ChunkOutOfBounds {
+                id,
+                offset: pos,
+                content_size,
+                children_size,
+                limit: end,
+            }
+        }
+        let children_start: u64 = content_start + content_size.to_u64()
+        let chunk_end: u64 = children_start + children_size.to_u64()
+        if children_size == 0u32 && id4_eq(id, CHUNK_IMAP) {
+            if content_size.to_u64() != IMAP_CHUNK_LEN {
+                fail .InvalidChunkLength {
+                    id: CHUNK_IMAP,
+                    expected: IMAP_CHUNK_LEN,
+                    actual: content_size.to_u64(),
+                }
+            }
+            found_start = content_start
+            found_end = children_start
+            has_found = true
+        }
+        pos = chunk_end
+    }
+    if has_found {
+        IndexMapView.from_imap_chunk(v.main_children[found_start..found_end])?
+    } else {
+        IndexMapView.default_map()
+    }
+}
+
+/// Validate every chunk header inside `MAIN` (direct children) and return total direct chunk count.
+pub fn VoxView.validate_chunks(v: VoxView) -> u64 fails { VoxError } {
+    let it: VoxChunkIter = v.chunks()
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        count += 1u64
+    }
+    count
+}
