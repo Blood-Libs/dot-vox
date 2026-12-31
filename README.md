@@ -103,6 +103,27 @@ let encoded: Vec<u8> = w.finish()?
 | Canonical writer (`write_vox`) | Yes (`std::io::Write`) | Yes (`VoxWriter` + `VoxScene.write_vox`) |
 | Freestanding `wasm32-unknown-unknown` (0 host imports) | Requires `default-features = false` | Out of the box (`caps: []`) |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `dot_vox` 5.2.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`530807686260264794`), ABBA interleaving, and `5×` liveness gates. Full harness and all 172 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 167-dot-vox Benchmark Workload (MagicaVoxel `.vox` v150 / v200 3D Voxel Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.209 ms/call | 0.350 ms/call | **Blood 1.68× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1908 KiB | 2240 KiB | -15% |
+| **Native ELF binary** (stripped release) | 160.0 KiB | 339.1 KiB | -53% |
+| **Release build time** (cold) | 1.7s | 5.1s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.078 ms/call | 0.837 ms/call | **Blood 10.77× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 22.6 KiB / **8.7 KiB** | 75.0 KiB / 27.8 KiB | -69% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 17.2 KiB / **8.2 KiB** | 65.6 KiB / 29.0 KiB | -72% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0` (0.97s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.68× faster natively** (`0.209 ms` vs `0.350 ms`) and **Blood is 10.77× faster in WASM32** (-72% `Oz` gz), with `0 unsafe`, `caps: []`, -53% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
